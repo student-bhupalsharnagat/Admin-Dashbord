@@ -468,12 +468,23 @@ async function startServer() {
     verifyInternalS2S,
     async (req: any, res: any) => {
       try {
-        const { masterId, brokerId, subBrokerId, masterName, tenantId } = req.query as Record<string, string>;
+        const {
+          role, userId, email, name,
+          masterId, brokerId, subBrokerId,
+          masterName, brokerName, subBrokerName,
+          tenantId
+        } = req.query as Record<string, string>;
         const clients = await (activeTradingDataProvider as any).getHierarchyClients({
+          role,
+          userId,
+          email,
+          name,
           masterId,
           brokerId,
           subBrokerId,
           masterName,
+          brokerName,
+          subBrokerName,
           tenantId
         });
         res.status(200).json({
@@ -484,6 +495,49 @@ async function startServer() {
       } catch (err: any) {
         console.error('[GET /api/internal/v1/hierarchy/clients] Error:', err);
         res.status(500).json({ success: false, error: err.message || 'Failed to retrieve hierarchy clients' });
+      }
+    }
+  );
+
+  // 10c. Authoritative S2S Full Downline Pull Endpoint ({ brokers, subBrokers, clients })
+  app.get(
+    ['/api/internal/v1/hierarchy/downline', '/api/internal/hierarchy/downline'],
+    verifyInternalS2S,
+    async (req: any, res: any) => {
+      try {
+        const {
+          role, userId, email, name,
+          masterId, brokerId, subBrokerId,
+          masterName, brokerName, subBrokerName,
+          tenantId
+        } = req.query as Record<string, string>;
+        const downline = await (activeTradingDataProvider as any).getHierarchyDownline({
+          role,
+          userId,
+          email,
+          name,
+          masterId,
+          brokerId,
+          subBrokerId,
+          masterName,
+          brokerName,
+          subBrokerName,
+          tenantId
+        });
+        res.status(200).json({
+          success: true,
+          brokers: downline.brokers,
+          subBrokers: downline.subBrokers,
+          clients: downline.clients,
+          totals: {
+            brokers: downline.brokers.length,
+            subBrokers: downline.subBrokers.length,
+            clients: downline.clients.length
+          }
+        });
+      } catch (err: any) {
+        console.error('[GET /api/internal/v1/hierarchy/downline] Error:', err);
+        res.status(500).json({ success: false, error: err.message || 'Failed to retrieve hierarchy downline' });
       }
     }
   );
@@ -1088,7 +1142,7 @@ async function startServer() {
            OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
         LIMIT 1
       `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      const masterRow = masterRes.rows[0];
+      let masterRow = masterRes.rows[0];
 
       // 3. Query brokers table
       const brokerRes = await query<any>(`
@@ -1102,7 +1156,7 @@ async function startServer() {
            OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
         LIMIT 1
       `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      const brokerRow = brokerRes.rows[0];
+      let brokerRow = brokerRes.rows[0];
 
       // 4. Query sub_brokers table
       const subBrokerRes = await query<any>(`
@@ -1116,7 +1170,7 @@ async function startServer() {
            OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
         LIMIT 1
       `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      const subBrokerRow = subBrokerRes.rows[0];
+      let subBrokerRow = subBrokerRes.rows[0];
 
       // 5. Query clients table
       const clientRes = await query<any>(`
@@ -1133,6 +1187,58 @@ async function startServer() {
 
       if (!user && !masterRow && !brokerRow && !subBrokerRow && !clientRow) {
         return res.status(200).json({ success: true, found: false, message: 'Account not found' });
+      }
+
+      // Fallback canonical entity resolution via matched user's email / hierarchy_id
+      // Guarantees users.id UUID is never used in place of canonical masters.id / brokers.id / sub_brokers.id
+      if (user) {
+        const uEmail = (user.email || '').trim().toLowerCase();
+        const uHierId = (user.hierarchy_id || '').trim().toLowerCase();
+        const uRole = String(user.role || '').toUpperCase();
+        if (!masterRow && (uRole === 'MASTER' || uRole === 'MASTER_ADMIN')) {
+          const mFallback = await query<any>(
+            `SELECT id, tenant_id, name, company, code, referral_code, email, phone, status,
+                    password_hash, commission_share, commission
+             FROM masters
+             WHERE LOWER(email) = $1 OR ($2 <> '' AND LOWER(id) = $2)
+             LIMIT 1`,
+            [uEmail, uHierId]
+          ).catch(() => ({ rows: [] }));
+          if (mFallback.rows[0]) masterRow = mFallback.rows[0];
+        }
+        if (!brokerRow && (uRole === 'BROKER' || uRole === 'BROKER_ADMIN')) {
+          const bFallback = await query<any>(
+            `SELECT id, tenant_id, master_id, master_name, name, company, code, referral_code, email, phone, status,
+                    password_hash, commission_share, commission
+             FROM brokers
+             WHERE LOWER(email) = $1 OR ($2 <> '' AND LOWER(id) = $2)
+             LIMIT 1`,
+            [uEmail, uHierId]
+          ).catch(() => ({ rows: [] }));
+          if (bFallback.rows[0]) brokerRow = bFallback.rows[0];
+        }
+        if (!subBrokerRow && uRole === 'SUB_BROKER') {
+          const sbFallback = await query<any>(
+            `SELECT id, tenant_id, broker_id, broker_name, master_id, name, code, referral_code, email, phone, status,
+                    password_hash, commission_share, commission
+             FROM sub_brokers
+             WHERE LOWER(email) = $1 OR ($2 <> '' AND LOWER(id) = $2)
+             LIMIT 1`,
+            [uEmail, uHierId]
+          ).catch(() => ({ rows: [] }));
+          if (sbFallback.rows[0]) subBrokerRow = sbFallback.rows[0];
+        }
+        if (!clientRow && (uRole === 'CLIENT' || uRole === 'TRADER_CLIENT')) {
+          const cFallback = await query<any>(
+            `SELECT id, tenant_id, sub_broker_id, sub_broker_name, broker_id, broker_name, master_id, master_name,
+                    client_code, name, email, phone, status, balance, password_hash
+             FROM clients
+             WHERE LOWER(email) = $1 OR ($2 <> '' AND LOWER(id) = $2)
+             LIMIT 1`,
+            [uEmail, uHierId]
+          ).catch(() => ({ rows: [] }));
+          if (cFallback.rows[0]) clientRow = cFallback.rows[0];
+        }
       }
 
       // Determine entity identity and role
@@ -1162,56 +1268,96 @@ async function startServer() {
       // Referral code resolution
       const referralCode = entity?.referral_code || entity?.code || entity?.client_code || user?.client_code || null;
 
-      // Lineage resolution
+      // Lineage resolution (canonical IDs + Names)
       let masterId: string | null = null;
+      let masterName: string | null = null;
       let brokerId: string | null = null;
+      let brokerName: string | null = null;
       let subBrokerId: string | null = null;
+      let subBrokerName: string | null = null;
       let initialBalance = 0;
       let commissionShare: number | null = null;
 
       if (resolvedRole === 'MASTER' || masterRow) {
         masterId = masterRow?.id || targetId;
+        masterName = masterRow?.name || resolvedName;
         const commVal = masterRow?.commission_share ?? masterRow?.commission;
         commissionShare = commVal !== null && commVal !== undefined ? (typeof commVal === 'number' ? commVal : parseFloat(String(commVal).replace(/[^0-9.]/g, '')) || 40) : 40;
       } else if (resolvedRole === 'BROKER' || brokerRow) {
         masterId = brokerRow?.master_id || null;
+        masterName = brokerRow?.master_name || null;
         brokerId = brokerRow?.id || targetId;
-        if (!masterId && brokerId) {
-          const bCheck = await query<any>('SELECT master_id FROM brokers WHERE id = $1 LIMIT 1', [brokerId]).catch(() => ({ rows: [] }));
-          if (bCheck.rows[0]?.master_id) masterId = bCheck.rows[0].master_id;
+        brokerName = brokerRow?.name || resolvedName;
+        if ((!masterId || !masterName) && brokerId) {
+          const bCheck = await query<any>(
+            `SELECT b.master_id, COALESCE(b.master_name, m.name) as master_name
+             FROM brokers b
+             LEFT JOIN masters m ON b.master_id = m.id
+             WHERE b.id = $1 LIMIT 1`,
+            [brokerId]
+          ).catch(() => ({ rows: [] }));
+          if (bCheck.rows[0]?.master_id && !masterId) masterId = bCheck.rows[0].master_id;
+          if (bCheck.rows[0]?.master_name && !masterName) masterName = bCheck.rows[0].master_name;
+        }
+        if (masterId && !masterName) {
+          const mCheck = await query<any>('SELECT name FROM masters WHERE id = $1 LIMIT 1', [masterId]).catch(() => ({ rows: [] }));
+          if (mCheck.rows[0]?.name) masterName = mCheck.rows[0].name;
         }
         const commVal = brokerRow?.commission_share ?? brokerRow?.commission;
         commissionShare = commVal !== null && commVal !== undefined ? (typeof commVal === 'number' ? commVal : parseFloat(String(commVal).replace(/[^0-9.]/g, '')) || 40) : 40;
       } else if (resolvedRole === 'SUB_BROKER' || subBrokerRow) {
         subBrokerId = subBrokerRow?.id || targetId;
+        subBrokerName = subBrokerRow?.name || resolvedName;
         brokerId = subBrokerRow?.broker_id || null;
+        brokerName = subBrokerRow?.broker_name || null;
         masterId = subBrokerRow?.master_id || null;
-        if (!brokerId || !masterId) {
-          const sbCheck = await query<any>('SELECT broker_id, master_id FROM sub_brokers WHERE id = $1 LIMIT 1', [subBrokerId]).catch(() => ({ rows: [] }));
+        if (!brokerId || !masterId || !brokerName) {
+          const sbCheck = await query<any>(
+            `SELECT sb.broker_id, COALESCE(sb.broker_name, b.name) as broker_name, COALESCE(sb.master_id, b.master_id) as master_id
+             FROM sub_brokers sb
+             LEFT JOIN brokers b ON sb.broker_id = b.id
+             WHERE sb.id = $1 LIMIT 1`,
+            [subBrokerId]
+          ).catch(() => ({ rows: [] }));
           if (sbCheck.rows[0]?.broker_id && !brokerId) brokerId = sbCheck.rows[0].broker_id;
+          if (sbCheck.rows[0]?.broker_name && !brokerName) brokerName = sbCheck.rows[0].broker_name;
           if (sbCheck.rows[0]?.master_id && !masterId) masterId = sbCheck.rows[0].master_id;
         }
-        if (!masterId && brokerId) {
-          const parentB = await query<any>('SELECT master_id FROM brokers WHERE id = $1 LIMIT 1', [brokerId]).catch(() => ({ rows: [] }));
-          if (parentB.rows[0]?.master_id) masterId = parentB.rows[0].master_id;
+        if ((!masterId || !masterName) && brokerId) {
+          const parentB = await query<any>(
+            `SELECT b.master_id, COALESCE(b.master_name, m.name) as master_name
+             FROM brokers b
+             LEFT JOIN masters m ON b.master_id = m.id
+             WHERE b.id = $1 LIMIT 1`,
+            [brokerId]
+          ).catch(() => ({ rows: [] }));
+          if (parentB.rows[0]?.master_id && !masterId) masterId = parentB.rows[0].master_id;
+          if (parentB.rows[0]?.master_name && !masterName) masterName = parentB.rows[0].master_name;
+        }
+        if (masterId && !masterName) {
+          const mCheck = await query<any>('SELECT name FROM masters WHERE id = $1 LIMIT 1', [masterId]).catch(() => ({ rows: [] }));
+          if (mCheck.rows[0]?.name) masterName = mCheck.rows[0].name;
         }
         const commVal = subBrokerRow?.commission_share ?? subBrokerRow?.commission;
         commissionShare = commVal !== null && commVal !== undefined ? (typeof commVal === 'number' ? commVal : parseFloat(String(commVal).replace(/[^0-9.]/g, '')) || 20) : 20;
       } else {
         // CLIENT
         if (!clientRow) {
-          const cRes = await query<any>('SELECT master_id, broker_id, sub_broker_id, balance, client_code FROM clients WHERE id = $1 OR client_code = $1 OR LOWER(email) = LOWER($2) LIMIT 1', [targetId, resolvedEmail]).catch(() => ({ rows: [] }));
+          const cRes = await query<any>('SELECT master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, balance, client_code FROM clients WHERE id = $1 OR client_code = $1 OR LOWER(email) = LOWER($2) LIMIT 1', [targetId, resolvedEmail]).catch(() => ({ rows: [] }));
           clientRow = cRes.rows[0];
         }
         if (clientRow) {
           masterId = clientRow.master_id || null;
+          masterName = clientRow.master_name || null;
           brokerId = clientRow.broker_id || null;
+          brokerName = clientRow.broker_name || null;
           subBrokerId = clientRow.sub_broker_id || null;
+          subBrokerName = clientRow.sub_broker_name || null;
           initialBalance = parseFloat(clientRow.balance) || 0;
         }
       }
 
-      // Ensure users table row exists with current credentials
+      // Ensure users table row exists with current credentials and canonical hierarchy_id
       await query(`
         INSERT INTO users (
           id, tenant_id, name, email, role, status, password_hash, phone,
@@ -1223,7 +1369,7 @@ async function startServer() {
           password_hash = COALESCE(users.password_hash, EXCLUDED.password_hash),
           status = EXCLUDED.status,
           phone = COALESCE(EXCLUDED.phone, users.phone),
-          hierarchy_id = COALESCE(users.hierarchy_id, EXCLUDED.hierarchy_id),
+          hierarchy_id = COALESCE(EXCLUDED.hierarchy_id, users.hierarchy_id),
           updated_at = CURRENT_TIMESTAMP
       `, [
         user?.id || `usr_${resolvedRole.toLowerCase()}_${targetId.replace(/[^a-z0-9]/gi, '')}`,
@@ -1263,8 +1409,11 @@ async function startServer() {
           referralCode,
           tenantId: resolvedTenantId,
           masterId: (resolvedRole === 'MASTER') ? (masterId || targetId) : masterId,
+          masterName,
           brokerId: (resolvedRole === 'BROKER') ? (brokerId || targetId) : brokerId,
+          brokerName,
           subBrokerId: (resolvedRole === 'SUB_BROKER') ? (subBrokerId || targetId) : subBrokerId,
+          subBrokerName,
           commissionShare,
           initialBalance
         }

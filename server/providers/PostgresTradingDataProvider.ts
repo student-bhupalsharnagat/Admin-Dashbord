@@ -2579,46 +2579,235 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     return list.find(c => c.id === id || c.client_code === id || c.id === id.replace('-', '')) || null;
   }
 
-  async getHierarchyClients(filters?: {
+  private async resolveHierarchyScope(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
     masterId?: string;
     brokerId?: string;
     subBrokerId?: string;
     masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
     tenantId?: string;
-  }): Promise<any[]> {
+  }): Promise<{
+    scopeRole: 'SUPER_ADMIN' | 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'NONE';
+    masterIds: Set<string>;
+    masterNames: Set<string>;
+    brokerIds: Set<string>;
+    brokerNames: Set<string>;
+    subBrokerIds: Set<string>;
+    subBrokerNames: Set<string>;
+  }> {
+    let rawRole = String(filters?.role || '').trim().toUpperCase();
+    const rawEmail = String(filters?.email || '').trim().toLowerCase();
+    const rawName = String(filters?.name || '').trim().toLowerCase();
+    const rawUserId = String(filters?.userId || '').trim();
+    const rawMasterId = String(filters?.masterId || '').trim();
+    const rawBrokerId = String(filters?.brokerId || '').trim();
+    const rawSubBrokerId = String(filters?.subBrokerId || '').trim();
+    const rawMasterName = String(filters?.masterName || '').trim().toLowerCase();
+    const rawBrokerName = String(filters?.brokerName || '').trim().toLowerCase();
+    const rawSubBrokerName = String(filters?.subBrokerName || '').trim().toLowerCase();
+
+    let userEmail = '';
+    let userHierId = '';
+    let userName = '';
+
+    // If userId or email is passed, resolve canonical email / hierarchy_id from users table too
+    if (rawUserId || rawEmail) {
+      const uRes = await this.executeQuery(
+        `SELECT id, email, name, role, hierarchy_id
+         FROM users
+         WHERE ($1 <> '' AND (LOWER(id) = LOWER($1) OR LOWER(hierarchy_id) = LOWER($1)))
+            OR ($2 <> '' AND LOWER(email) = LOWER($2))
+         LIMIT 1`,
+        [rawUserId, rawEmail]
+      ).catch(() => ({ rows: [] }));
+      const uRow = uRes.rows[0];
+      if (uRow) {
+        userEmail = String(uRow.email || '').trim().toLowerCase();
+        userHierId = String(uRow.hierarchy_id || '').trim();
+        userName = String(uRow.name || '').trim().toLowerCase();
+        if (!rawRole && uRow.role) {
+          rawRole = String(uRow.role).trim().toUpperCase();
+        }
+      }
+    }
+
+    const emails = Array.from(new Set([rawEmail, userEmail].filter(Boolean)));
+    const masterIds = new Set<string>([rawMasterId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
+    const masterNames = new Set<string>([rawMasterName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
+    const brokerIds = new Set<string>([rawBrokerId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
+    const brokerNames = new Set<string>([rawBrokerName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
+    const subBrokerIds = new Set<string>([rawSubBrokerId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
+    const subBrokerNames = new Set<string>([rawSubBrokerName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
+
+    let scopeRole: 'SUPER_ADMIN' | 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'NONE' = 'SUPER_ADMIN';
+    if (rawRole.includes('SUPER') || rawRole.includes('PLATFORM_OWNER') || rawRole.includes('TENANT_ADMIN')) {
+      scopeRole = 'SUPER_ADMIN';
+    } else if (rawRole.includes('MASTER')) {
+      scopeRole = 'MASTER';
+    } else if (rawRole.includes('SUB')) {
+      scopeRole = 'SUB_BROKER';
+    } else if (rawRole.includes('BROKER')) {
+      scopeRole = 'BROKER';
+    } else if (rawSubBrokerId || rawSubBrokerName) {
+      scopeRole = 'SUB_BROKER';
+    } else if (rawBrokerId || rawBrokerName) {
+      scopeRole = 'BROKER';
+    } else if (rawMasterId || rawMasterName) {
+      scopeRole = 'MASTER';
+    } else if (emails.length > 0 || rawName || rawUserId) {
+      // Infer role from canonical hierarchy tables when role param wasn't supplied
+      const mInf = await this.executeQuery(
+        `SELECT id, name FROM masters
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))
+         LIMIT 1`,
+        [emails, Array.from(masterIds), Array.from(masterNames)]
+      ).catch(() => ({ rows: [] }));
+      if (mInf.rows[0]) {
+        scopeRole = 'MASTER';
+      } else {
+        const bInf = await this.executeQuery(
+          `SELECT id, name FROM brokers
+           WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+              OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+              OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))
+           LIMIT 1`,
+          [emails, Array.from(brokerIds), Array.from(brokerNames)]
+        ).catch(() => ({ rows: [] }));
+        if (bInf.rows[0]) {
+          scopeRole = 'BROKER';
+        } else {
+          const sbInf = await this.executeQuery(
+            `SELECT id, name FROM sub_brokers
+             WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+                OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+                OR (cardinality($3::text[]) > 0 AND LOWER(name) = ANY($3::text[]))
+             LIMIT 1`,
+            [emails, Array.from(subBrokerIds), Array.from(subBrokerNames)]
+          ).catch(() => ({ rows: [] }));
+          scopeRole = sbInf.rows[0] ? 'SUB_BROKER' : 'NONE';
+        }
+      }
+    }
+
+    // Resolve canonical IDs & names from PostgreSQL for the active scope
+    if (scopeRole === 'MASTER' || (scopeRole === 'SUPER_ADMIN' && (rawMasterId || rawMasterName))) {
+      const mRes = await this.executeQuery(
+        `SELECT id, name FROM masters
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))`,
+        [emails, Array.from(masterIds), Array.from(masterNames)]
+      ).catch(() => ({ rows: [] }));
+      for (const r of mRes.rows) {
+        if (r.id) masterIds.add(String(r.id).toLowerCase().trim());
+        if (r.name) masterNames.add(String(r.name).toLowerCase().trim());
+      }
+    }
+
+    if (scopeRole === 'BROKER' || (scopeRole === 'SUPER_ADMIN' && (rawBrokerId || rawBrokerName))) {
+      const bRes = await this.executeQuery(
+        `SELECT id, name FROM brokers
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))`,
+        [emails, Array.from(brokerIds), Array.from(brokerNames)]
+      ).catch(() => ({ rows: [] }));
+      for (const r of bRes.rows) {
+        if (r.id) brokerIds.add(String(r.id).toLowerCase().trim());
+        if (r.name) brokerNames.add(String(r.name).toLowerCase().trim());
+      }
+    }
+
+    if (scopeRole === 'SUB_BROKER' || (scopeRole === 'SUPER_ADMIN' && (rawSubBrokerId || rawSubBrokerName))) {
+      const sbRes = await this.executeQuery(
+        `SELECT id, name FROM sub_brokers
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND LOWER(name) = ANY($3::text[]))`,
+        [emails, Array.from(subBrokerIds), Array.from(subBrokerNames)]
+      ).catch(() => ({ rows: [] }));
+      for (const r of sbRes.rows) {
+        if (r.id) subBrokerIds.add(String(r.id).toLowerCase().trim());
+        if (r.name) subBrokerNames.add(String(r.name).toLowerCase().trim());
+      }
+    }
+
+    return {
+      scopeRole,
+      masterIds,
+      masterNames,
+      brokerIds,
+      brokerNames,
+      subBrokerIds,
+      subBrokerNames,
+    };
+  }
+
+  async getHierarchyDownline(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
+    masterId?: string;
+    brokerId?: string;
+    subBrokerId?: string;
+    masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
+    tenantId?: string;
+  }): Promise<{ brokers: Broker[]; subBrokers: SubBroker[]; clients: any[] }> {
     const defaultTenants = new Set(['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', '']);
+    const tenantId = filters?.tenantId;
+    const effectiveTenant = (tenantId && !defaultTenants.has(tenantId)) ? tenantId : undefined;
+
+    const scope = await this.resolveHierarchyScope(filters);
+    if (scope.scopeRole === 'NONE') {
+      return { brokers: [], subBrokers: [], clients: [] };
+    }
+
+    const [allBrokers, allSubBrokers] = await Promise.all([
+      this.getBrokers(effectiveTenant),
+      this.getSubBrokers(effectiveTenant),
+    ]);
+
     let sql = `
       SELECT c.*, t.name as tenant_name,
-             COALESCE(c.sub_broker_name, sb.name) as parent_sub_broker_name,
-             COALESCE(c.broker_name, b.name) as parent_broker_name,
-             COALESCE(c.master_name, m.name) as parent_master_name,
-             COALESCE(c.sub_broker_id, sb.id) as resolved_sub_broker_id,
-             COALESCE(c.broker_id, sb.broker_id, b.id) as resolved_broker_id,
-             COALESCE(c.master_id, b.master_id, m.id) as resolved_master_id
+             COALESCE(NULLIF(c.sub_broker_name, ''), sb.name) as parent_sub_broker_name,
+             COALESCE(NULLIF(c.broker_name, ''), b.name, sb.broker_name) as parent_broker_name,
+             COALESCE(NULLIF(c.master_name, ''), m.name, b.master_name) as parent_master_name,
+             COALESCE(NULLIF(c.sub_broker_id, ''), sb.id) as resolved_sub_broker_id,
+             COALESCE(NULLIF(c.broker_id, ''), sb.broker_id, b.id) as resolved_broker_id,
+             COALESCE(NULLIF(c.master_id, ''), sb.master_id, b.master_id, m.id) as resolved_master_id
       FROM clients c
       LEFT JOIN tenants t ON c.tenant_id = t.id
-      LEFT JOIN sub_brokers sb ON (c.sub_broker_id = sb.id OR (c.sub_broker_name IS NOT NULL AND LOWER(c.sub_broker_name) = LOWER(sb.name)))
-      LEFT JOIN brokers b ON (COALESCE(c.broker_id, sb.broker_id) = b.id OR (c.broker_name IS NOT NULL AND LOWER(c.broker_name) = LOWER(b.name)))
-      LEFT JOIN masters m ON (COALESCE(c.master_id, b.master_id) = m.id OR (c.master_name IS NOT NULL AND LOWER(c.master_name) = LOWER(m.name)))
+      LEFT JOIN sub_brokers sb ON (c.sub_broker_id = sb.id OR (c.sub_broker_name IS NOT NULL AND c.sub_broker_name <> '' AND LOWER(c.sub_broker_name) = LOWER(sb.name)))
+      LEFT JOIN brokers b ON (COALESCE(NULLIF(c.broker_id, ''), sb.broker_id) = b.id OR (c.broker_name IS NOT NULL AND c.broker_name <> '' AND LOWER(c.broker_name) = LOWER(b.name)))
+      LEFT JOIN masters m ON (COALESCE(NULLIF(c.master_id, ''), sb.master_id, b.master_id) = m.id OR (c.master_name IS NOT NULL AND c.master_name <> '' AND LOWER(c.master_name) = LOWER(m.name)))
       WHERE 1=1
     `;
     const params: any[] = [];
-    const tenantId = filters?.tenantId;
-    if (tenantId && !defaultTenants.has(tenantId)) {
-      params.push(tenantId);
+    if (effectiveTenant) {
+      params.push(effectiveTenant);
       sql += ` AND c.tenant_id = $${params.length}`;
     }
 
     sql += ' ORDER BY c.created_at ASC';
     const res = await this.executeQuery(sql, params).catch(() => ({ rows: [] }));
 
-    const dbClients = res.rows.map(r => {
-      const mId = r.master_id || r.resolved_master_id || null;
-      const mName = r.master_name || r.parent_master_name || 'Alpha Prime Master';
-      const bId = r.broker_id || r.resolved_broker_id || null;
-      const bName = r.broker_name || r.parent_broker_name || 'Apex Broking';
-      const sId = r.sub_broker_id || r.resolved_sub_broker_id || null;
-      const sName = r.sub_broker_name || r.parent_sub_broker_name || (sId ? 'Sub-Broker Admin' : 'Unassigned');
+    const allClients = res.rows.map(r => {
+      const mId = r.resolved_master_id || r.master_id || null;
+      const mName = r.parent_master_name || r.master_name || null;
+      const bId = r.resolved_broker_id || r.broker_id || null;
+      const bName = r.parent_broker_name || r.broker_name || null;
+      const sId = r.resolved_sub_broker_id || r.sub_broker_id || null;
+      const sName = r.parent_sub_broker_name || r.sub_broker_name || (sId ? 'Sub-Broker Admin' : 'Unassigned');
       const rawBal = parseFloat(String(r.balance || '0').replace(/[^0-9.-]/g, '')) || 0;
 
       return {
@@ -2650,81 +2839,174 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       };
     });
 
-    // Actively merge with live Trading Platform wallet balances
-    try {
-      const liveRes = await tradingPlatformClient.getLiveClients(tenantId);
-      const remoteClients = Array.isArray(liveRes.data?.clients)
-        ? liveRes.data.clients
-        : (Array.isArray(liveRes.data?.items) ? liveRes.data.items : (Array.isArray(liveRes.data) ? liveRes.data : []));
+    const matchesSet = (val: any, set: Set<string>) => {
+      if (!val || set.size === 0) return false;
+      return set.has(String(val).toLowerCase().trim());
+    };
 
-      if (liveRes.success && remoteClients && remoteClients.length > 0) {
-        const remoteClientMap = new Map<string, any>();
-        for (const rc of remoteClients) {
-          const keys = [rc.id, rc.userId, rc.user_id, rc.clientCode, rc.client_code, rc.email].filter(Boolean);
-          for (const k of keys) {
-            remoteClientMap.set(String(k).toLowerCase().trim(), rc);
+    let scopedBrokers: Broker[] = [];
+    let scopedSubBrokers: SubBroker[] = [];
+    let scopedClients: any[] = [];
+
+    if (scope.scopeRole === 'SUPER_ADMIN') {
+      const hasExplicitMaster = Boolean(filters?.masterId || filters?.masterName);
+      const hasExplicitBroker = Boolean(filters?.brokerId || filters?.brokerName);
+      const hasExplicitSub = Boolean(filters?.subBrokerId || filters?.subBrokerName);
+
+      scopedBrokers = allBrokers;
+      scopedSubBrokers = allSubBrokers;
+      scopedClients = allClients;
+
+      if (hasExplicitMaster) {
+        scopedBrokers = scopedBrokers.filter(b =>
+          matchesSet(b.master_id || (b as any).masterId, scope.masterIds) ||
+          matchesSet(b.master_name || (b as any).masterName || (b as any).parentMaster, scope.masterNames)
+        );
+        const mBrokerIds = new Set(scopedBrokers.map(b => b.id.toLowerCase()));
+        scopedSubBrokers = scopedSubBrokers.filter(sb =>
+          matchesSet((sb as any).master_id || (sb as any).masterId, scope.masterIds) ||
+          matchesSet(sb.broker_id || (sb as any).brokerId, mBrokerIds)
+        );
+        const mSubIds = new Set(scopedSubBrokers.map(sb => sb.id.toLowerCase()));
+        scopedClients = scopedClients.filter(c =>
+          matchesSet(c.masterId, scope.masterIds) ||
+          matchesSet(c.masterName, scope.masterNames) ||
+          matchesSet(c.brokerId, mBrokerIds) ||
+          matchesSet(c.subBrokerId, mSubIds)
+        );
+      }
+
+      if (hasExplicitBroker) {
+        scopedBrokers = scopedBrokers.filter(b =>
+          matchesSet(b.id, scope.brokerIds) || matchesSet(b.name, scope.brokerNames)
+        );
+        scopedSubBrokers = scopedSubBrokers.filter(sb =>
+          matchesSet(sb.broker_id || (sb as any).brokerId, scope.brokerIds) ||
+          matchesSet(sb.broker_name || (sb as any).brokerName || (sb as any).parentBroker, scope.brokerNames)
+        );
+        const bSubIds = new Set(scopedSubBrokers.map(sb => sb.id.toLowerCase()));
+        scopedClients = scopedClients.filter(c =>
+          matchesSet(c.brokerId, scope.brokerIds) ||
+          matchesSet(c.brokerName, scope.brokerNames) ||
+          matchesSet(c.subBrokerId, bSubIds)
+        );
+      }
+
+      if (hasExplicitSub) {
+        scopedSubBrokers = scopedSubBrokers.filter(sb =>
+          matchesSet(sb.id, scope.subBrokerIds) || matchesSet(sb.name, scope.subBrokerNames)
+        );
+        scopedClients = scopedClients.filter(c =>
+          matchesSet(c.subBrokerId, scope.subBrokerIds) || matchesSet(c.subBrokerName, scope.subBrokerNames)
+        );
+      }
+    } else if (scope.scopeRole === 'MASTER') {
+      scopedBrokers = allBrokers.filter(b =>
+        matchesSet(b.master_id || (b as any).masterId, scope.masterIds) ||
+        matchesSet(b.master_name || (b as any).masterName || (b as any).parentMaster, scope.masterNames)
+      );
+      const allowedBrokerIds = new Set(scopedBrokers.map(b => b.id.toLowerCase()));
+      const allowedBrokerNames = new Set(scopedBrokers.map(b => String(b.name || '').toLowerCase().trim()).filter(Boolean));
+
+      scopedSubBrokers = allSubBrokers.filter(sb =>
+        matchesSet((sb as any).master_id || (sb as any).masterId, scope.masterIds) ||
+        matchesSet(sb.broker_id || (sb as any).brokerId, allowedBrokerIds) ||
+        matchesSet(sb.broker_name || (sb as any).brokerName || (sb as any).parentBroker, allowedBrokerNames)
+      );
+      const allowedSubIds = new Set(scopedSubBrokers.map(sb => sb.id.toLowerCase()));
+      const allowedSubNames = new Set(scopedSubBrokers.map(sb => String(sb.name || '').toLowerCase().trim()).filter(Boolean));
+
+      scopedClients = allClients.filter(c =>
+        matchesSet(c.masterId, scope.masterIds) ||
+        matchesSet(c.masterName, scope.masterNames) ||
+        matchesSet(c.brokerId, allowedBrokerIds) ||
+        matchesSet(c.brokerName, allowedBrokerNames) ||
+        matchesSet(c.subBrokerId, allowedSubIds) ||
+        matchesSet(c.subBrokerName, allowedSubNames)
+      );
+    } else if (scope.scopeRole === 'BROKER') {
+      scopedBrokers = [];
+      scopedSubBrokers = allSubBrokers.filter(sb =>
+        matchesSet(sb.broker_id || (sb as any).brokerId, scope.brokerIds) ||
+        matchesSet(sb.broker_name || (sb as any).brokerName || (sb as any).parentBroker, scope.brokerNames)
+      );
+      const allowedSubIds = new Set(scopedSubBrokers.map(sb => sb.id.toLowerCase()));
+      const allowedSubNames = new Set(scopedSubBrokers.map(sb => String(sb.name || '').toLowerCase().trim()).filter(Boolean));
+
+      scopedClients = allClients.filter(c =>
+        matchesSet(c.brokerId, scope.brokerIds) ||
+        matchesSet(c.brokerName, scope.brokerNames) ||
+        matchesSet(c.subBrokerId, allowedSubIds) ||
+        matchesSet(c.subBrokerName, allowedSubNames)
+      );
+    } else if (scope.scopeRole === 'SUB_BROKER') {
+      scopedBrokers = [];
+      scopedSubBrokers = [];
+      scopedClients = allClients.filter(c =>
+        matchesSet(c.subBrokerId, scope.subBrokerIds) ||
+        matchesSet(c.subBrokerName, scope.subBrokerNames)
+      );
+    }
+
+    // Actively merge scoped clients with live Trading Platform wallet balances
+    if (scopedClients.length > 0) {
+      try {
+        const liveRes = await tradingPlatformClient.getLiveClients(tenantId);
+        const remoteClients = Array.isArray(liveRes.data?.clients)
+          ? liveRes.data.clients
+          : (Array.isArray(liveRes.data?.items) ? liveRes.data.items : (Array.isArray(liveRes.data) ? liveRes.data : []));
+
+        if (liveRes.success && remoteClients && remoteClients.length > 0) {
+          const remoteClientMap = new Map<string, any>();
+          for (const rc of remoteClients) {
+            const keys = [rc.id, rc.userId, rc.user_id, rc.clientCode, rc.client_code, rc.email].filter(Boolean);
+            for (const k of keys) {
+              remoteClientMap.set(String(k).toLowerCase().trim(), rc);
+            }
           }
-        }
 
-        for (const c of dbClients) {
-          const cId = String(c.id || '').toLowerCase().trim();
-          const cCode = String(c.clientCode || '').toLowerCase().trim();
-          const cEmail = String(c.email || '').toLowerCase().trim();
-          const rc = remoteClientMap.get(cId) || (cCode && remoteClientMap.get(cCode)) || (cEmail && remoteClientMap.get(cEmail));
-          if (rc) {
-            const rawLiveBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance;
-            if (rawLiveBal !== undefined && rawLiveBal !== null && rawLiveBal !== '') {
-              const liveBal = parseCleanNumber(rawLiveBal);
-              c.balance = liveBal;
-              c.wallet_balance = liveBal;
+          for (const c of scopedClients) {
+            const cId = String(c.id || '').toLowerCase().trim();
+            const cCode = String(c.clientCode || '').toLowerCase().trim();
+            const cEmail = String(c.email || '').toLowerCase().trim();
+            const rc = remoteClientMap.get(cId) || (cCode && remoteClientMap.get(cCode)) || (cEmail && remoteClientMap.get(cEmail));
+            if (rc) {
+              const rawLiveBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance;
+              if (rawLiveBal !== undefined && rawLiveBal !== null && rawLiveBal !== '') {
+                const liveBal = parseCleanNumber(rawLiveBal);
+                c.balance = liveBal;
+                c.wallet_balance = liveBal;
+              }
             }
           }
         }
+      } catch (err: any) {
+        console.warn('[getHierarchyDownline] Live balance fetch notice:', err?.message || err);
       }
-    } catch (err: any) {
-      console.warn('[getHierarchyClients] Live balance fetch notice:', err?.message || err);
     }
 
-    // Apply hierarchy filters
-    let filtered = dbClients;
-    const filterMasterId = filters?.masterId ? String(filters.masterId).toLowerCase().trim() : '';
-    const filterMasterName = filters?.masterName ? String(filters.masterName).toLowerCase().trim() : '';
-    const filterBrokerId = filters?.brokerId ? String(filters.brokerId).toLowerCase().trim() : '';
-    const filterSubBrokerId = filters?.subBrokerId ? String(filters.subBrokerId).toLowerCase().trim() : '';
+    return {
+      brokers: scopedBrokers,
+      subBrokers: scopedSubBrokers,
+      clients: scopedClients,
+    };
+  }
 
-    if (filterMasterId) {
-      filtered = filtered.filter(c => {
-        const mId = String(c.masterId || '').toLowerCase().trim();
-        const mName = String(c.masterName || '').toLowerCase().trim();
-        return mId === filterMasterId || mName === filterMasterId || (c.id && c.id.toLowerCase() === filterMasterId);
-      });
-    }
-
-    if (filterMasterName) {
-      filtered = filtered.filter(c => {
-        const mName = String(c.masterName || '').toLowerCase().trim();
-        const mId = String(c.masterId || '').toLowerCase().trim();
-        return mName.includes(filterMasterName) || mName === filterMasterName || mId === filterMasterName;
-      });
-    }
-
-    if (filterBrokerId) {
-      filtered = filtered.filter(c => {
-        const bId = String(c.brokerId || '').toLowerCase().trim();
-        const bName = String(c.brokerName || '').toLowerCase().trim();
-        return bId === filterBrokerId || bName === filterBrokerId || (c.id && c.id.toLowerCase() === filterBrokerId);
-      });
-    }
-
-    if (filterSubBrokerId) {
-      filtered = filtered.filter(c => {
-        const sId = String(c.subBrokerId || '').toLowerCase().trim();
-        const sName = String(c.subBrokerName || '').toLowerCase().trim();
-        return sId === filterSubBrokerId || sName === filterSubBrokerId || (c.id && c.id.toLowerCase() === filterSubBrokerId);
-      });
-    }
-
-    return filtered;
+  async getHierarchyClients(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
+    masterId?: string;
+    brokerId?: string;
+    subBrokerId?: string;
+    masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
+    tenantId?: string;
+  }): Promise<any[]> {
+    const downline = await this.getHierarchyDownline(filters);
+    return downline.clients;
   }
 
   async deleteClient(id: string): Promise<{ success: boolean; error?: string }> {

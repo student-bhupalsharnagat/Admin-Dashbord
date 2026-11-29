@@ -70,12 +70,31 @@ export interface ITradingDataProvider {
   getSubBrokers(tenantId?: string, brokerId?: string): Promise<SubBroker[]>;
   getClients(tenantId?: string, subBrokerId?: string): Promise<Client[]>;
   getHierarchyClients?(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
     masterId?: string;
     brokerId?: string;
     subBrokerId?: string;
     masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
     tenantId?: string;
   }): Promise<any[]>;
+  getHierarchyDownline?(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
+    masterId?: string;
+    brokerId?: string;
+    subBrokerId?: string;
+    masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
+    tenantId?: string;
+  }): Promise<{ brokers: Broker[]; subBrokers: SubBroker[]; clients: any[] }>;
   createMaster(data: Partial<Master>): Promise<Master>;
   createBroker(data: Partial<Broker>): Promise<Broker>;
   createSubBroker(data: Partial<SubBroker>): Promise<SubBroker>;
@@ -1471,34 +1490,122 @@ export class MockTradingDataProvider implements ITradingDataProvider {
   }
 
   async getHierarchyClients(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
     masterId?: string;
     brokerId?: string;
     subBrokerId?: string;
     masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
     tenantId?: string;
   }): Promise<any[]> {
-    let list = this.clients;
-    if (filters?.tenantId) list = list.filter(c => c.tenant_id === filters.tenantId);
-    if (filters?.masterId) list = list.filter(c => (c as any).master_id === filters.masterId || (c as any).masterId === filters.masterId);
-    if (filters?.masterName) list = list.filter(c => (c as any).master_name?.toLowerCase().includes(filters.masterName!.toLowerCase()) || (c as any).masterName?.toLowerCase().includes(filters.masterName!.toLowerCase()));
-    if (filters?.brokerId) list = list.filter(c => (c as any).broker_id === filters.brokerId || (c as any).brokerId === filters.brokerId);
-    if (filters?.subBrokerId) list = list.filter(c => c.sub_broker_id === filters.subBrokerId || (c as any).subBrokerId === filters.subBrokerId);
-    return list.map(c => ({
-      id: c.id,
-      userId: (c as any).userId || (c as any).user_id || c.id,
-      clientCode: c.client_code || c.id,
-      name: c.name,
-      email: c.email,
-      phone: c.phone || '',
-      status: c.status,
-      balance: c.wallet_balance || 0,
-      masterId: (c as any).master_id || (c as any).masterId || null,
-      masterName: (c as any).master_name || (c as any).masterName || null,
-      brokerId: (c as any).broker_id || (c as any).brokerId || null,
-      brokerName: (c as any).broker_name || (c as any).brokerName || null,
-      subBrokerId: c.sub_broker_id || (c as any).subBrokerId || null,
-      subBrokerName: c.sub_broker_name || (c as any).subBrokerName || null,
-    }));
+    return (await this.getHierarchyDownline(filters)).clients;
+  }
+
+  async getHierarchyDownline(filters?: {
+    role?: string;
+    userId?: string;
+    email?: string;
+    name?: string;
+    masterId?: string;
+    brokerId?: string;
+    subBrokerId?: string;
+    masterName?: string;
+    brokerName?: string;
+    subBrokerName?: string;
+    tenantId?: string;
+  }): Promise<{ brokers: Broker[]; subBrokers: SubBroker[]; clients: any[] }> {
+    const roleStr = String(filters?.role || '').trim().toUpperCase();
+    const isSuper = roleStr.includes('SUPER') || roleStr.includes('PLATFORM_OWNER') || roleStr.includes('TENANT_ADMIN');
+    const isMaster = !isSuper && (roleStr.includes('MASTER') || (!roleStr && Boolean(filters?.masterId || filters?.masterName)));
+    const isSub = !isSuper && !isMaster && (roleStr.includes('SUB') || (!roleStr && Boolean(filters?.subBrokerId || filters?.subBrokerName)));
+    const isBroker = !isSuper && !isMaster && !isSub && (roleStr.includes('BROKER') || (!roleStr && Boolean(filters?.brokerId || filters?.brokerName)));
+
+    const matchName = (val: any, target?: string) => target && String(val || '').toLowerCase().includes(target.toLowerCase());
+    const matchId = (val: any, target?: string) => target && String(val || '').toLowerCase() === target.toLowerCase();
+
+    let brokers = this.brokers;
+    let subBrokers = this.subBrokers;
+    let clients = this.clients;
+    if (filters?.tenantId) {
+      brokers = brokers.filter(b => b.tenant_id === filters.tenantId);
+      subBrokers = subBrokers.filter(sb => sb.tenant_id === filters.tenantId);
+      clients = clients.filter(c => c.tenant_id === filters.tenantId);
+    }
+
+    if (isMaster) {
+      const matchedMasters = this.masters.filter(m =>
+        (filters?.email && m.email?.toLowerCase() === filters.email.toLowerCase()) ||
+        matchId(m.id, filters?.masterId || filters?.userId) ||
+        matchName(m.name, filters?.masterName || filters?.name)
+      );
+      const mIds = new Set([filters?.masterId, filters?.userId, ...matchedMasters.map(m => m.id)].filter(Boolean).map(v => String(v).toLowerCase()));
+      const mNames = new Set([filters?.masterName, filters?.name, ...matchedMasters.map(m => m.name)].filter(Boolean).map(v => String(v).toLowerCase()));
+      brokers = brokers.filter(b => mIds.has(String((b as any).master_id || (b as any).masterId || '').toLowerCase()) || mNames.has(String((b as any).master_name || (b as any).masterName || '').toLowerCase()));
+      const bIds = new Set(brokers.map(b => b.id.toLowerCase()));
+      subBrokers = subBrokers.filter(sb => mIds.has(String((sb as any).master_id || '').toLowerCase()) || bIds.has(String((sb as any).broker_id || (sb as any).brokerId || '').toLowerCase()));
+      const sbIds = new Set(subBrokers.map(sb => sb.id.toLowerCase()));
+      clients = clients.filter(c =>
+        mIds.has(String((c as any).master_id || (c as any).masterId || '').toLowerCase()) ||
+        mNames.has(String((c as any).master_name || (c as any).masterName || '').toLowerCase()) ||
+        bIds.has(String((c as any).broker_id || (c as any).brokerId || '').toLowerCase()) ||
+        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase())
+      );
+    } else if (isBroker) {
+      const matchedBrokers = brokers.filter(b =>
+        (filters?.email && b.email?.toLowerCase() === filters.email.toLowerCase()) ||
+        matchId(b.id, filters?.brokerId || filters?.userId) ||
+        matchName(b.name, filters?.brokerName || filters?.name)
+      );
+      const bIds = new Set([filters?.brokerId, filters?.userId, ...matchedBrokers.map(b => b.id)].filter(Boolean).map(v => String(v).toLowerCase()));
+      const bNames = new Set([filters?.brokerName, filters?.name, ...matchedBrokers.map(b => b.name)].filter(Boolean).map(v => String(v).toLowerCase()));
+      brokers = [];
+      subBrokers = subBrokers.filter(sb => bIds.has(String((sb as any).broker_id || (sb as any).brokerId || '').toLowerCase()) || bNames.has(String((sb as any).broker_name || (sb as any).brokerName || '').toLowerCase()));
+      const sbIds = new Set(subBrokers.map(sb => sb.id.toLowerCase()));
+      clients = clients.filter(c =>
+        bIds.has(String((c as any).broker_id || (c as any).brokerId || '').toLowerCase()) ||
+        bNames.has(String((c as any).broker_name || (c as any).brokerName || '').toLowerCase()) ||
+        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase())
+      );
+    } else if (isSub) {
+      const matchedSubs = subBrokers.filter(sb =>
+        (filters?.email && sb.email?.toLowerCase() === filters.email.toLowerCase()) ||
+        matchId(sb.id, filters?.subBrokerId || filters?.userId) ||
+        matchName(sb.name, filters?.subBrokerName || filters?.name)
+      );
+      const sbIds = new Set([filters?.subBrokerId, filters?.userId, ...matchedSubs.map(sb => sb.id)].filter(Boolean).map(v => String(v).toLowerCase()));
+      const sbNames = new Set([filters?.subBrokerName, filters?.name, ...matchedSubs.map(sb => sb.name)].filter(Boolean).map(v => String(v).toLowerCase()));
+      brokers = [];
+      subBrokers = [];
+      clients = clients.filter(c =>
+        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase()) ||
+        sbNames.has(String(c.sub_broker_name || (c as any).subBrokerName || '').toLowerCase())
+      );
+    }
+
+    return {
+      brokers,
+      subBrokers,
+      clients: clients.map(c => ({
+        id: c.id,
+        userId: (c as any).userId || (c as any).user_id || c.id,
+        clientCode: c.client_code || c.id,
+        name: c.name,
+        email: c.email,
+        phone: c.phone || '',
+        status: c.status,
+        balance: c.wallet_balance || 0,
+        masterId: (c as any).master_id || (c as any).masterId || null,
+        masterName: (c as any).master_name || (c as any).masterName || null,
+        brokerId: (c as any).broker_id || (c as any).brokerId || null,
+        brokerName: (c as any).broker_name || (c as any).brokerName || null,
+        subBrokerId: c.sub_broker_id || (c as any).subBrokerId || null,
+        subBrokerName: c.sub_broker_name || (c as any).subBrokerName || null,
+      })),
+    };
   }
 
   async createMaster(data: Partial<Master>): Promise<Master> {
