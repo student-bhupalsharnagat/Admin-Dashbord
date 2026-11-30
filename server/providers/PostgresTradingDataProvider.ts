@@ -85,6 +85,8 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   private supportRepliesMap: Map<string, any[]> = new Map();
   // Last-known-good in-memory failover cache used immediately if PostgreSQL times out or drops connections
   private lastGoodCache: Map<string, { data: any; timestamp: number }> = new Map();
+  private hierarchyColsPromise: Promise<void> | null = null;
+  private hierarchyColsReady = false;
   private suspiciousAlertsList: any[] = [
     { id: 'ALT-101', severity: 'HIGH', type: 'RAPID_ORDER_PLACEMENT', entity: 'CLT-009', detail: '14 orders placed in 2.1s exceeding throttle rate', status: 'PENDING', time: '10:45 AM' },
     { id: 'ALT-102', severity: 'CRITICAL', type: 'MARGIN_BREACH', entity: 'BRK-104', detail: 'Net margin utilization reached 92.4%', status: 'PENDING', time: '11:12 AM' },
@@ -311,6 +313,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`,
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`,
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
+      `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS phone VARCHAR(64)`,
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS commission_share NUMERIC(8, 2) DEFAULT 20.00`,
       `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)`,
@@ -1582,19 +1585,52 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     return list.find(b => b.id === id) || null;
   }
 
+  private async ensureHierarchyColumnsReady(): Promise<void> {
+    if (this.hierarchyColsReady) return;
+    if (this.hierarchyColsPromise) return this.hierarchyColsPromise;
+    this.hierarchyColsPromise = (async () => {
+      const ddl = [
+        `ALTER TABLE brokers ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
+        `ALTER TABLE brokers ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
+        `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`,
+        `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`,
+        `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
+        `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sub_broker_id VARCHAR(64)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS sub_broker_name VARCHAR(255)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
+        `ALTER TABLE clients ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_id VARCHAR(64)`,
+        `ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_name VARCHAR(255)`
+      ];
+      await Promise.allSettled(ddl.map(q => this.executeQuery(q)));
+      this.hierarchyColsReady = true;
+    })().catch(() => {});
+    return this.hierarchyColsPromise;
+  }
+
   async updateBroker(id: string, data: Partial<Broker>): Promise<Broker | null> {
+    await this.ensureHierarchyColumnsReady();
     const fields: string[] = [];
     const params: any[] = [];
 
-    if (data.name) { params.push(data.name); fields.push(`name = $${params.length}`); }
-    if (data.email) { params.push(data.email); fields.push(`email = $${params.length}`); }
-    if (data.phone) { params.push(data.phone); fields.push(`phone = $${params.length}`); }
-    if (data.status) { params.push(data.status); fields.push(`status = $${params.length}`); }
-    const masterId = data.master_id || (data as any).masterId;
-    if (masterId) {
-      params.push(masterId); fields.push(`master_id = $${params.length}`);
-      const mName = (data as any).master_name || (data as any).masterName;
-      if (mName) { params.push(mName); fields.push(`master_name = $${params.length}`); }
+    if (data.name !== undefined) { params.push(data.name ?? null); fields.push(`name = $${params.length}`); }
+    if (data.email !== undefined) { params.push(data.email ?? null); fields.push(`email = $${params.length}`); }
+    if (data.phone !== undefined) { params.push(data.phone ?? null); fields.push(`phone = $${params.length}`); }
+    if (data.status !== undefined) { params.push(data.status ?? null); fields.push(`status = $${params.length}`); }
+    const masterId = data.master_id !== undefined ? data.master_id : (data as any).masterId;
+    if (masterId !== undefined) {
+      params.push(masterId ?? null); fields.push(`master_id = $${params.length}`);
+    }
+    const mName = (data as any).master_name !== undefined ? (data as any).master_name : (data as any).masterName;
+    if (mName !== undefined) {
+      params.push(mName ?? null); fields.push(`master_name = $${params.length}`);
     }
     const comm = (data as any).commissionShare ?? (data as any).commission_share ?? data.commission ?? (data as any).commission_earned;
     if (comm !== undefined) {
@@ -1616,6 +1652,49 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     if (this.createdBrokersMap.has(id)) {
       const existing = this.createdBrokersMap.get(id)!;
       this.createdBrokersMap.set(id, { ...existing, ...data });
+    }
+    this.clearCache();
+
+    const rowRes = await this.executeQuery(
+      `SELECT b.*, t.name as tenant_name, m.name as parent_master_name
+       FROM brokers b
+       LEFT JOIN tenants t ON b.tenant_id = t.id
+       LEFT JOIN masters m ON b.master_id = m.id
+       WHERE b.id = $1 LIMIT 1`,
+      [id]
+    ).catch(() => ({ rows: [] }));
+    if (rowRes.rows[0]) {
+      const r = rowRes.rows[0];
+      const commShare = r.commission_share !== null && r.commission_share !== undefined
+        ? Number(r.commission_share)
+        : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+      return {
+        id: r.id,
+        master_id: r.master_id,
+        masterId: r.master_id,
+        master_name: r.master_name || r.parent_master_name || 'Master Admin',
+        masterName: r.master_name || r.parent_master_name || 'Master Admin',
+        parentMaster: r.master_name || r.parent_master_name || 'Master Admin',
+        master: r.master_name || r.parent_master_name || 'Master Admin',
+        tenant_id: r.tenant_id,
+        tenant_name: r.tenant_name || 'Alpha Prime Capital',
+        name: r.name,
+        company: r.company || r.name,
+        code: r.code,
+        referralCode: r.referral_code || generateReferralCode('BRK', r.id),
+        referral_code: r.referral_code || generateReferralCode('BRK', r.id),
+        email: r.email,
+        phone: r.phone || '',
+        status: r.status as 'ACTIVE' | 'SUSPENDED',
+        sub_brokers_count: r.sub_brokers_count || 0,
+        clients_count: r.clients_count || 0,
+        turnover: r.turnover || '₹0',
+        commission: r.commission || `${commShare}%`,
+        commission_earned: r.commission || `${commShare}%`,
+        commissionShare: commShare,
+        commission_share: commShare,
+        created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+      } as Broker;
     }
 
     const list = await this.getBrokers();
@@ -1858,22 +1937,29 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   async updateSubBroker(id: string, data: Partial<SubBroker>): Promise<SubBroker | null> {
+    await this.ensureHierarchyColumnsReady();
     const fields: string[] = [];
     const params: any[] = [];
 
-    if (data.name) { params.push(data.name); fields.push(`name = $${params.length}`); }
-    if (data.email) { params.push(data.email); fields.push(`email = $${params.length}`); }
-    if (data.phone) { params.push(data.phone); fields.push(`phone = $${params.length}`); }
-    if (data.status) { params.push(data.status); fields.push(`status = $${params.length}`); }
-    const brokerId = data.broker_id || (data as any).brokerId;
-    if (brokerId) {
-      params.push(brokerId); fields.push(`broker_id = $${params.length}`);
-      const bName = (data as any).broker_name || (data as any).brokerName;
-      if (bName) { params.push(bName); fields.push(`broker_name = $${params.length}`); }
+    if (data.name !== undefined) { params.push(data.name ?? null); fields.push(`name = $${params.length}`); }
+    if (data.email !== undefined) { params.push(data.email ?? null); fields.push(`email = $${params.length}`); }
+    if (data.phone !== undefined) { params.push(data.phone ?? null); fields.push(`phone = $${params.length}`); }
+    if (data.status !== undefined) { params.push(data.status ?? null); fields.push(`status = $${params.length}`); }
+    const brokerId = data.broker_id !== undefined ? data.broker_id : (data as any).brokerId;
+    if (brokerId !== undefined) {
+      params.push(brokerId ?? null); fields.push(`broker_id = $${params.length}`);
     }
-    const masterId = (data as any).master_id || (data as any).masterId;
-    if (masterId) {
-      params.push(masterId); fields.push(`master_id = $${params.length}`);
+    const bName = (data as any).broker_name !== undefined ? (data as any).broker_name : (data as any).brokerName;
+    if (bName !== undefined) {
+      params.push(bName ?? null); fields.push(`broker_name = $${params.length}`);
+    }
+    const masterId = (data as any).master_id !== undefined ? (data as any).master_id : (data as any).masterId;
+    if (masterId !== undefined) {
+      params.push(masterId ?? null); fields.push(`master_id = $${params.length}`);
+    }
+    const masterName = (data as any).master_name !== undefined ? (data as any).master_name : (data as any).masterName;
+    if (masterName !== undefined) {
+      params.push(masterName ?? null); fields.push(`master_name = $${params.length}`);
     }
     const comm = (data as any).commissionShare ?? (data as any).commission_share ?? data.commission ?? (data as any).commission_earned;
     if (comm !== undefined) {
@@ -1895,6 +1981,48 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     if (this.createdSubBrokersMap.has(id)) {
       const existing = this.createdSubBrokersMap.get(id)!;
       this.createdSubBrokersMap.set(id, { ...existing, ...data });
+    }
+    this.clearCache();
+
+    const rowRes = await this.executeQuery(
+      `SELECT sb.*, t.name as tenant_name, b.name as parent_broker_name
+       FROM sub_brokers sb
+       LEFT JOIN tenants t ON sb.tenant_id = t.id
+       LEFT JOIN brokers b ON sb.broker_id = b.id
+       WHERE sb.id = $1 LIMIT 1`,
+      [id]
+    ).catch(() => ({ rows: [] }));
+    if (rowRes.rows[0]) {
+      const r = rowRes.rows[0];
+      const commShare = r.commission_share !== null && r.commission_share !== undefined
+        ? Number(r.commission_share)
+        : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+      return {
+        id: r.id,
+        broker_id: r.broker_id,
+        brokerId: r.broker_id,
+        broker_name: r.broker_name || r.parent_broker_name || 'Broker Admin',
+        brokerName: r.broker_name || r.parent_broker_name || 'Broker Admin',
+        parentBroker: r.broker_name || r.parent_broker_name || 'Broker Admin',
+        master_id: r.master_id,
+        masterId: r.master_id,
+        tenant_id: r.tenant_id,
+        tenant_name: r.tenant_name || 'Alpha Prime Capital',
+        name: r.name,
+        code: r.code,
+        referralCode: r.referral_code || generateReferralCode('SUB', r.id),
+        referral_code: r.referral_code || generateReferralCode('SUB', r.id),
+        email: r.email,
+        phone: r.phone || '',
+        status: r.status as 'ACTIVE' | 'SUSPENDED',
+        clients_count: r.clients_count || 0,
+        turnover: r.turnover || '₹0',
+        commission: r.commission || `${commShare}%`,
+        commission_earned: r.commission || `${commShare}%`,
+        commissionShare: commShare,
+        commission_share: commShare,
+        created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+      };
     }
 
     const list = await this.getSubBrokers();
@@ -2468,13 +2596,14 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   async updateClient(id: string, data: Partial<Client>): Promise<Client | null> {
+    await this.ensureHierarchyColumnsReady();
     const existing = this.clientOverrides.get(id) || this.clientOverrides.get(id.replace('-', '')) || {};
     let masterIdVal = (data as any).master_id !== undefined ? (data as any).master_id : (data as any).masterId;
-    let masterNameVal = (data as any).master_name || (data as any).masterName || (data as any).master;
+    let masterNameVal = (data as any).master_name !== undefined ? (data as any).master_name : ((data as any).masterName !== undefined ? (data as any).masterName : (data as any).master);
     let brokerIdVal = (data as any).broker_id !== undefined ? (data as any).broker_id : (data as any).brokerId;
-    let brokerNameVal = (data as any).broker_name || (data as any).brokerName || (data as any).broker;
+    let brokerNameVal = (data as any).broker_name !== undefined ? (data as any).broker_name : ((data as any).brokerName !== undefined ? (data as any).brokerName : (data as any).broker);
     let subBrokerIdVal = data.sub_broker_id !== undefined ? data.sub_broker_id : (data as any).subBrokerId;
-    let subBrokerNameVal = (data as any).sub_broker_name || (data as any).subBrokerName;
+    let subBrokerNameVal = (data as any).sub_broker_name !== undefined ? (data as any).sub_broker_name : (data as any).subBrokerName;
 
     // Resolve missing hierarchy names or IDs from database
     if (subBrokerIdVal || subBrokerNameVal) {
@@ -2485,7 +2614,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         LEFT JOIN masters m ON b.master_id = m.id
         WHERE sb.id = $1 OR sb.name = $1 OR ($2::text IS NOT NULL AND (sb.name ILIKE $2 OR sb.id = $2))
         LIMIT 1
-      `, [subBrokerIdVal || '', subBrokerNameVal || null]);
+      `, [subBrokerIdVal || '', subBrokerNameVal || null]).catch(() => ({ rows: [] }));
       if (sbRes.rows[0]) {
         if (!subBrokerIdVal) subBrokerIdVal = sbRes.rows[0].id;
         if (!subBrokerNameVal) subBrokerNameVal = sbRes.rows[0].name;
@@ -2503,7 +2632,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         LEFT JOIN masters m ON b.master_id = m.id
         WHERE b.id = $1 OR b.name = $1 OR ($2::text IS NOT NULL AND (b.name ILIKE $2 OR b.id = $2))
         LIMIT 1
-      `, [brokerIdVal || '', brokerNameVal || null]);
+      `, [brokerIdVal || '', brokerNameVal || null]).catch(() => ({ rows: [] }));
       if (bRes.rows[0]) {
         if (!brokerIdVal) brokerIdVal = bRes.rows[0].id;
         if (!brokerNameVal) brokerNameVal = bRes.rows[0].name;
@@ -2518,7 +2647,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         FROM masters m
         WHERE m.id = $1 OR m.name = $1 OR ($2::text IS NOT NULL AND (m.name ILIKE $2 OR m.id = $2))
         LIMIT 1
-      `, [masterIdVal || '', masterNameVal || null]);
+      `, [masterIdVal || '', masterNameVal || null]).catch(() => ({ rows: [] }));
       if (mRes.rows[0]) {
         if (!masterIdVal) masterIdVal = mRes.rows[0].id;
         if (!masterNameVal) masterNameVal = mRes.rows[0].name;
@@ -2532,11 +2661,11 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       phone: data.phone !== undefined ? data.phone : existing.phone,
       email: data.email !== undefined ? data.email.trim().toLowerCase() : existing.email,
       masterId: masterIdVal !== undefined ? masterIdVal : existing.masterId,
-      masterName: masterNameVal || existing.masterName,
+      masterName: masterNameVal !== undefined ? masterNameVal : existing.masterName,
       brokerId: brokerIdVal !== undefined ? brokerIdVal : existing.brokerId,
-      brokerName: brokerNameVal || existing.brokerName,
+      brokerName: brokerNameVal !== undefined ? brokerNameVal : existing.brokerName,
       subBrokerId: subBrokerIdVal !== undefined ? subBrokerIdVal : existing.subBrokerId,
-      subBrokerName: subBrokerNameVal || existing.subBrokerName
+      subBrokerName: subBrokerNameVal !== undefined ? subBrokerNameVal : existing.subBrokerName
     };
     this.clientOverrides.set(id, updatedOverrides);
     this.clientOverrides.set(id.replace('-', ''), updatedOverrides);
@@ -2544,29 +2673,29 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     const fields: string[] = [];
     const params: any[] = [];
 
-    if (data.name) { params.push(data.name); fields.push(`name = $${params.length}`); }
-    if (data.email) { params.push(data.email.trim().toLowerCase()); fields.push(`email = $${params.length}`); }
-    if (data.phone) { params.push(data.phone); fields.push(`phone = $${params.length}`); }
-    if (data.status) { params.push(data.status); fields.push(`status = $${params.length}`); }
+    if (data.name !== undefined) { params.push(data.name ?? null); fields.push(`name = $${params.length}`); }
+    if (data.email !== undefined) { params.push(data.email ? data.email.trim().toLowerCase() : null); fields.push(`email = $${params.length}`); }
+    if (data.phone !== undefined) { params.push(data.phone ?? null); fields.push(`phone = $${params.length}`); }
+    if (data.status !== undefined) { params.push(data.status ?? null); fields.push(`status = $${params.length}`); }
     if (subBrokerIdVal !== undefined) {
-      params.push(subBrokerIdVal); fields.push(`sub_broker_id = $${params.length}`);
+      params.push(subBrokerIdVal ?? null); fields.push(`sub_broker_id = $${params.length}`);
     }
-    if (subBrokerNameVal) {
-      params.push(subBrokerNameVal); fields.push(`sub_broker_name = $${params.length}`);
+    if (subBrokerNameVal !== undefined) {
+      params.push(subBrokerNameVal ?? null); fields.push(`sub_broker_name = $${params.length}`);
     }
     if (brokerIdVal !== undefined) {
-      params.push(brokerIdVal); fields.push(`broker_id = $${params.length}`);
+      params.push(brokerIdVal ?? null); fields.push(`broker_id = $${params.length}`);
     }
-    if (brokerNameVal) {
-      params.push(brokerNameVal); fields.push(`broker_name = $${params.length}`);
+    if (brokerNameVal !== undefined) {
+      params.push(brokerNameVal ?? null); fields.push(`broker_name = $${params.length}`);
     }
     if (masterIdVal !== undefined) {
-      params.push(masterIdVal); fields.push(`master_id = $${params.length}`);
+      params.push(masterIdVal ?? null); fields.push(`master_id = $${params.length}`);
     }
-    if (masterNameVal) {
-      params.push(masterNameVal); fields.push(`master_name = $${params.length}`);
+    if (masterNameVal !== undefined) {
+      params.push(masterNameVal ?? null); fields.push(`master_name = $${params.length}`);
     }
-    if (data.wallet_balance !== undefined) { params.push(data.wallet_balance); fields.push(`balance = $${params.length}`); }
+    if (data.wallet_balance !== undefined) { params.push(data.wallet_balance ?? 0); fields.push(`balance = $${params.length}`); }
 
     if (fields.length > 0) {
       params.push(id);
@@ -2575,6 +2704,71 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         params
       ).catch(() => {});
     }
+    this.clearCache();
+
+    // Fast single-row lookup (avoids 10s+ getClients() remote TP/positions fanout inside updateClient)
+    const rowRes = await this.executeQuery(
+      `SELECT c.*, t.name as tenant_name,
+              COALESCE(NULLIF(c.sub_broker_name, ''), sb.name) as parent_sub_broker_name,
+              COALESCE(NULLIF(c.broker_name, ''), b.name, sb.broker_name) as parent_broker_name,
+              COALESCE(NULLIF(c.master_name, ''), m.name, b.master_name) as parent_master_name,
+              COALESCE(NULLIF(c.broker_id, ''), sb.broker_id) as resolved_broker_id,
+              COALESCE(NULLIF(c.master_id, ''), b.master_id) as resolved_master_id
+       FROM clients c
+       LEFT JOIN tenants t ON c.tenant_id = t.id
+       LEFT JOIN sub_brokers sb ON c.sub_broker_id = sb.id
+       LEFT JOIN brokers b ON COALESCE(c.broker_id, sb.broker_id) = b.id
+       LEFT JOIN masters m ON COALESCE(c.master_id, b.master_id) = m.id
+       WHERE c.id = $1 OR c.client_code = $1 LIMIT 1`,
+      [id]
+    ).catch(() => ({ rows: [] }));
+
+    const r = rowRes.rows[0];
+    if (r) {
+      const mId = updatedOverrides.masterId !== undefined ? updatedOverrides.masterId : (r.master_id || r.resolved_master_id || null);
+      const mName = updatedOverrides.masterName !== undefined ? updatedOverrides.masterName : (r.master_name || r.parent_master_name || null);
+      const bId = updatedOverrides.brokerId !== undefined ? updatedOverrides.brokerId : (r.broker_id || r.resolved_broker_id || null);
+      const bName = updatedOverrides.brokerName !== undefined ? updatedOverrides.brokerName : (r.broker_name || r.parent_broker_name || null);
+      const sId = updatedOverrides.subBrokerId !== undefined ? updatedOverrides.subBrokerId : (r.sub_broker_id || null);
+      const sName = updatedOverrides.subBrokerName !== undefined ? updatedOverrides.subBrokerName : (r.sub_broker_name || r.parent_sub_broker_name || null);
+      const rawBal = parseFloat(r.balance || '0') || 0;
+      return {
+        id: r.id,
+        client_code: r.client_code,
+        sub_broker_id: sId,
+        sub_broker_name: sName || 'Unassigned',
+        broker_id: bId,
+        broker_name: bName || 'Unassigned',
+        broker: bName || 'Unassigned',
+        master_id: mId,
+        master_name: mName || 'Unassigned',
+        master: mName || 'Unassigned',
+        subBrokerId: sId,
+        subBrokerName: sName || 'Unassigned',
+        brokerId: bId,
+        brokerName: bName || 'Unassigned',
+        masterId: mId,
+        masterName: mName || 'Unassigned',
+        tenant_id: r.tenant_id,
+        tenant_name: r.tenant_name || 'Alpha Prime Capital',
+        name: updatedOverrides.name || r.name,
+        email: updatedOverrides.email || r.email,
+        phone: updatedOverrides.phone || r.phone || '',
+        status: r.status as 'ACTIVE' | 'SUSPENDED',
+        account: r.status,
+        kyc_status: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')) as KYCStatus,
+        kyc: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')),
+        balance: `₹${rawBal.toLocaleString('en-IN')}`,
+        wallet_balance: rawBal,
+        available_margin: parseFloat(r.equity || '0'),
+        todays_pl: 0,
+        pl: '+₹0',
+        pnl: 0,
+        open_positions_count: 0,
+        created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-01-01'
+      } as any;
+    }
+
     const list = await this.getClients();
     return list.find(c => c.id === id || c.client_code === id || c.id === id.replace('-', '')) || null;
   }
@@ -2614,22 +2808,46 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     let userEmail = '';
     let userHierId = '';
     let userName = '';
+    let userMasterId = '';
+    let userMasterName = '';
+    let userBrokerId = '';
+    let userBrokerName = '';
+    let userSubBrokerId = '';
+    let userSubBrokerName = '';
 
-    // If userId or email is passed, resolve canonical email / hierarchy_id from users table too
-    if (rawUserId || rawEmail) {
-      const uRes = await this.executeQuery(
-        `SELECT id, email, name, role, hierarchy_id
+    // Resolve all candidate IDs & Names from users table when userId, email, or name is supplied
+    if (rawUserId || rawEmail || rawName) {
+      let uRes = await this.executeQuery(
+        `SELECT id, email, name, role, hierarchy_id,
+                master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name
          FROM users
          WHERE ($1 <> '' AND (LOWER(id) = LOWER($1) OR LOWER(hierarchy_id) = LOWER($1)))
-            OR ($2 <> '' AND LOWER(email) = LOWER($2))
+            OR ($2 <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($2)))
+            OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3)))
          LIMIT 1`,
-        [rawUserId, rawEmail]
-      ).catch(() => ({ rows: [] }));
+        [rawUserId, rawEmail, rawName]
+      ).catch(async () =>
+        this.executeQuery(
+          `SELECT id, email, name, role, hierarchy_id
+           FROM users
+           WHERE ($1 <> '' AND (LOWER(id) = LOWER($1) OR LOWER(hierarchy_id) = LOWER($1)))
+              OR ($2 <> '' AND LOWER(TRIM(email)) = LOWER(TRIM($2)))
+              OR ($3 <> '' AND LOWER(TRIM(name)) = LOWER(TRIM($3)))
+           LIMIT 1`,
+          [rawUserId, rawEmail, rawName]
+        ).catch(() => ({ rows: [] }))
+      );
       const uRow = uRes.rows[0];
       if (uRow) {
         userEmail = String(uRow.email || '').trim().toLowerCase();
         userHierId = String(uRow.hierarchy_id || '').trim();
         userName = String(uRow.name || '').trim().toLowerCase();
+        userMasterId = String(uRow.master_id || '').trim();
+        userMasterName = String(uRow.master_name || '').trim().toLowerCase();
+        userBrokerId = String(uRow.broker_id || '').trim();
+        userBrokerName = String(uRow.broker_name || '').trim().toLowerCase();
+        userSubBrokerId = String(uRow.sub_broker_id || '').trim();
+        userSubBrokerName = String(uRow.sub_broker_name || '').trim().toLowerCase();
         if (!rawRole && uRow.role) {
           rawRole = String(uRow.role).trim().toUpperCase();
         }
@@ -2637,12 +2855,12 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     }
 
     const emails = Array.from(new Set([rawEmail, userEmail].filter(Boolean)));
-    const masterIds = new Set<string>([rawMasterId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
-    const masterNames = new Set<string>([rawMasterName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
-    const brokerIds = new Set<string>([rawBrokerId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
-    const brokerNames = new Set<string>([rawBrokerName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
-    const subBrokerIds = new Set<string>([rawSubBrokerId, rawUserId, userHierId].filter(Boolean).map(v => v.toLowerCase()));
-    const subBrokerNames = new Set<string>([rawSubBrokerName, rawName, userName].filter(Boolean).map(v => v.toLowerCase()));
+    const masterIds = new Set<string>([rawMasterId, rawUserId, userHierId, userMasterId].filter(Boolean).map(v => v.toLowerCase()));
+    const masterNames = new Set<string>([rawMasterName, rawName, userName, userMasterName].filter(Boolean).map(v => v.toLowerCase()));
+    const brokerIds = new Set<string>([rawBrokerId, rawUserId, userHierId, userBrokerId].filter(Boolean).map(v => v.toLowerCase()));
+    const brokerNames = new Set<string>([rawBrokerName, rawName, userName, userBrokerName].filter(Boolean).map(v => v.toLowerCase()));
+    const subBrokerIds = new Set<string>([rawSubBrokerId, rawUserId, userHierId, userSubBrokerId].filter(Boolean).map(v => v.toLowerCase()));
+    const subBrokerNames = new Set<string>([rawSubBrokerName, rawName, userName, userSubBrokerName].filter(Boolean).map(v => v.toLowerCase()));
 
     let scopeRole: 'SUPER_ADMIN' | 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'NONE' = 'SUPER_ADMIN';
     if (rawRole.includes('SUPER') || rawRole.includes('PLATFORM_OWNER') || rawRole.includes('TENANT_ADMIN')) {
@@ -2663,9 +2881,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       // Infer role from canonical hierarchy tables when role param wasn't supplied
       const mInf = await this.executeQuery(
         `SELECT id, name FROM masters
-         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(TRIM(name)) = ANY($3::text[]) OR LOWER(TRIM(company)) = ANY($3::text[])))
          LIMIT 1`,
         [emails, Array.from(masterIds), Array.from(masterNames)]
       ).catch(() => ({ rows: [] }));
@@ -2674,9 +2892,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       } else {
         const bInf = await this.executeQuery(
           `SELECT id, name FROM brokers
-           WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-              OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-              OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))
+           WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+              OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+              OR (cardinality($3::text[]) > 0 AND (LOWER(TRIM(name)) = ANY($3::text[]) OR LOWER(TRIM(company)) = ANY($3::text[])))
            LIMIT 1`,
           [emails, Array.from(brokerIds), Array.from(brokerNames)]
         ).catch(() => ({ rows: [] }));
@@ -2685,9 +2903,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         } else {
           const sbInf = await this.executeQuery(
             `SELECT id, name FROM sub_brokers
-             WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-                OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-                OR (cardinality($3::text[]) > 0 AND LOWER(name) = ANY($3::text[]))
+             WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+                OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+                OR (cardinality($3::text[]) > 0 AND LOWER(TRIM(name)) = ANY($3::text[]))
              LIMIT 1`,
             [emails, Array.from(subBrokerIds), Array.from(subBrokerNames)]
           ).catch(() => ({ rows: [] }));
@@ -2696,46 +2914,75 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       }
     }
 
-    // Resolve canonical IDs & names from PostgreSQL for the active scope
+    // Resolve all canonical IDs & names from PostgreSQL + in-memory maps for the active scope
     if (scopeRole === 'MASTER' || (scopeRole === 'SUPER_ADMIN' && (rawMasterId || rawMasterName))) {
       const mRes = await this.executeQuery(
-        `SELECT id, name FROM masters
-         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))`,
+        `SELECT id, name, company FROM masters
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(TRIM(name)) = ANY($3::text[]) OR LOWER(TRIM(company)) = ANY($3::text[])))`,
         [emails, Array.from(masterIds), Array.from(masterNames)]
       ).catch(() => ({ rows: [] }));
       for (const r of mRes.rows) {
         if (r.id) masterIds.add(String(r.id).toLowerCase().trim());
         if (r.name) masterNames.add(String(r.name).toLowerCase().trim());
+        if (r.company) masterNames.add(String(r.company).toLowerCase().trim());
+      }
+      for (const cm of this.createdMastersMap.values()) {
+        const cmId = String(cm.id || '').toLowerCase().trim();
+        const cmEmail = String(cm.email || '').toLowerCase().trim();
+        const cmName = String(cm.name || '').toLowerCase().trim();
+        if (masterIds.has(cmId) || (cmEmail && emails.includes(cmEmail)) || masterNames.has(cmName)) {
+          if (cmId) masterIds.add(cmId);
+          if (cmName) masterNames.add(cmName);
+        }
       }
     }
 
     if (scopeRole === 'BROKER' || (scopeRole === 'SUPER_ADMIN' && (rawBrokerId || rawBrokerName))) {
       const bRes = await this.executeQuery(
-        `SELECT id, name FROM brokers
-         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-            OR (cardinality($3::text[]) > 0 AND (LOWER(name) = ANY($3::text[]) OR LOWER(company) = ANY($3::text[])))`,
+        `SELECT id, name, company FROM brokers
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND (LOWER(TRIM(name)) = ANY($3::text[]) OR LOWER(TRIM(company)) = ANY($3::text[])))`,
         [emails, Array.from(brokerIds), Array.from(brokerNames)]
       ).catch(() => ({ rows: [] }));
       for (const r of bRes.rows) {
         if (r.id) brokerIds.add(String(r.id).toLowerCase().trim());
         if (r.name) brokerNames.add(String(r.name).toLowerCase().trim());
+        if (r.company) brokerNames.add(String(r.company).toLowerCase().trim());
+      }
+      for (const cb of this.createdBrokersMap.values()) {
+        const cbId = String(cb.id || '').toLowerCase().trim();
+        const cbEmail = String(cb.email || '').toLowerCase().trim();
+        const cbName = String(cb.name || '').toLowerCase().trim();
+        if (brokerIds.has(cbId) || (cbEmail && emails.includes(cbEmail)) || brokerNames.has(cbName)) {
+          if (cbId) brokerIds.add(cbId);
+          if (cbName) brokerNames.add(cbName);
+        }
       }
     }
 
     if (scopeRole === 'SUB_BROKER' || (scopeRole === 'SUPER_ADMIN' && (rawSubBrokerId || rawSubBrokerName))) {
       const sbRes = await this.executeQuery(
         `SELECT id, name FROM sub_brokers
-         WHERE (cardinality($1::text[]) > 0 AND LOWER(email) = ANY($1::text[]))
-            OR (cardinality($2::text[]) > 0 AND (LOWER(id) = ANY($2::text[]) OR LOWER(code) = ANY($2::text[])))
-            OR (cardinality($3::text[]) > 0 AND LOWER(name) = ANY($3::text[]))`,
+         WHERE (cardinality($1::text[]) > 0 AND LOWER(TRIM(email)) = ANY($1::text[]))
+            OR (cardinality($2::text[]) > 0 AND (LOWER(TRIM(id)) = ANY($2::text[]) OR LOWER(TRIM(code)) = ANY($2::text[])))
+            OR (cardinality($3::text[]) > 0 AND LOWER(TRIM(name)) = ANY($3::text[]))`,
         [emails, Array.from(subBrokerIds), Array.from(subBrokerNames)]
       ).catch(() => ({ rows: [] }));
       for (const r of sbRes.rows) {
         if (r.id) subBrokerIds.add(String(r.id).toLowerCase().trim());
         if (r.name) subBrokerNames.add(String(r.name).toLowerCase().trim());
+      }
+      for (const csb of this.createdSubBrokersMap.values()) {
+        const sbId = String(csb.id || '').toLowerCase().trim();
+        const sbEmail = String(csb.email || '').toLowerCase().trim();
+        const sbName = String(csb.name || '').toLowerCase().trim();
+        if (subBrokerIds.has(sbId) || (sbEmail && emails.includes(sbEmail)) || subBrokerNames.has(sbName)) {
+          if (sbId) subBrokerIds.add(sbId);
+          if (sbName) subBrokerNames.add(sbName);
+        }
       }
     }
 
@@ -2802,21 +3049,22 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     const res = await this.executeQuery(sql, params).catch(() => ({ rows: [] }));
 
     const allClients = res.rows.map(r => {
-      const mId = r.resolved_master_id || r.master_id || null;
-      const mName = r.parent_master_name || r.master_name || null;
-      const bId = r.resolved_broker_id || r.broker_id || null;
-      const bName = r.parent_broker_name || r.broker_name || null;
-      const sId = r.resolved_sub_broker_id || r.sub_broker_id || null;
-      const sName = r.parent_sub_broker_name || r.sub_broker_name || (sId ? 'Sub-Broker Admin' : 'Unassigned');
+      const over = this.clientOverrides.get(r.id) || (r.client_code && this.clientOverrides.get(r.client_code)) || this.clientOverrides.get(String(r.id || '').replace('-', ''));
+      const mId = over?.masterId !== undefined ? over.masterId : (r.resolved_master_id || r.master_id || null);
+      const mName = over?.masterName !== undefined ? over.masterName : (r.parent_master_name || r.master_name || null);
+      const bId = over?.brokerId !== undefined ? over.brokerId : (r.resolved_broker_id || r.broker_id || null);
+      const bName = over?.brokerName !== undefined ? over.brokerName : (r.parent_broker_name || r.broker_name || null);
+      const sId = over?.subBrokerId !== undefined ? over.subBrokerId : (r.resolved_sub_broker_id || r.sub_broker_id || null);
+      const sName = over?.subBrokerName !== undefined ? over.subBrokerName : (r.parent_sub_broker_name || r.sub_broker_name || (sId ? 'Sub-Broker Admin' : 'Unassigned'));
       const rawBal = parseFloat(String(r.balance || '0').replace(/[^0-9.-]/g, '')) || 0;
 
       return {
         id: r.id,
         userId: r.user_id || r.id,
         clientCode: r.client_code || r.id,
-        name: r.name,
-        email: r.email,
-        phone: r.phone || '',
+        name: over?.name || r.name,
+        email: over?.email || r.email,
+        phone: over?.phone || r.phone || '',
         status: (r.status || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED',
         balance: rawBal,
         wallet_balance: rawBal,
@@ -2910,6 +3158,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
 
       scopedSubBrokers = allSubBrokers.filter(sb =>
         matchesSet((sb as any).master_id || (sb as any).masterId, scope.masterIds) ||
+        matchesSet((sb as any).master_name || (sb as any).masterName, scope.masterNames) ||
         matchesSet(sb.broker_id || (sb as any).brokerId, allowedBrokerIds) ||
         matchesSet(sb.broker_name || (sb as any).brokerName || (sb as any).parentBroker, allowedBrokerNames)
       );

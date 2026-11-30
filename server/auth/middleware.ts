@@ -294,22 +294,30 @@ export function requireHierarchyEntity(
     if (!targetId) {
       return next();
     }
-    const hasAccess = await requireHierarchyAccess(entityType, targetId, user);
-    if (!hasAccess) {
-      await writeSecurityAuditLog({
-        tenantId: user.tenant_id,
-        userName: user.name,
-        action: 'CROSS_HIERARCHY_ACCESS_BLOCKED',
-        module: 'SECURITY',
-        details: `Role ${user.role} (${user.id}) attempted unauthorized access to ${entityType} '${targetId}' on ${req.method} ${req.path}`,
-        ipAddress: req.ip || req.socket.remoteAddress
-      }).catch(() => {});
-      return res.status(403).json({
-        error: 'FORBIDDEN',
-        message: `Access denied. You do not have permission to access or modify this ${entityType}.`
+    try {
+      const hasAccess = await requireHierarchyAccess(entityType, targetId, user);
+      if (!hasAccess) {
+        await writeSecurityAuditLog({
+          tenantId: user.tenant_id,
+          userName: user.name,
+          action: 'CROSS_HIERARCHY_ACCESS_BLOCKED',
+          module: 'SECURITY',
+          details: `Role ${user.role} (${user.id}) attempted unauthorized access to ${entityType} '${targetId}' on ${req.method} ${req.path}`,
+          ipAddress: req.ip || req.socket.remoteAddress
+        }).catch(() => {});
+        return res.status(403).json({
+          error: 'FORBIDDEN',
+          message: `Access denied. You do not have permission to access or modify this ${entityType}.`
+        });
+      }
+      next();
+    } catch (err: any) {
+      console.error('[requireHierarchyEntity] Error checking access:', err?.message || err);
+      return res.status(500).json({
+        error: 'HIERARCHY_ACCESS_CHECK_FAILED',
+        message: err?.message || 'Failed to validate hierarchy access'
       });
     }
-    next();
   };
 }
 

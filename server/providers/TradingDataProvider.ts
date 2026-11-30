@@ -1524,65 +1524,111 @@ export class MockTradingDataProvider implements ITradingDataProvider {
     const isSub = !isSuper && !isMaster && (roleStr.includes('SUB') || (!roleStr && Boolean(filters?.subBrokerId || filters?.subBrokerName)));
     const isBroker = !isSuper && !isMaster && !isSub && (roleStr.includes('BROKER') || (!roleStr && Boolean(filters?.brokerId || filters?.brokerName)));
 
-    const matchName = (val: any, target?: string) => target && String(val || '').toLowerCase().includes(target.toLowerCase());
-    const matchId = (val: any, target?: string) => target && String(val || '').toLowerCase() === target.toLowerCase();
+    const emailNorm = String(filters?.email || '').trim().toLowerCase();
+    const nameNorm = String(filters?.name || '').trim().toLowerCase();
+    const hasMatch = (val: any, set: Set<string>) => Boolean(val && set.has(String(val).trim().toLowerCase()));
 
     let brokers = this.brokers;
     let subBrokers = this.subBrokers;
     let clients = this.clients;
-    if (filters?.tenantId) {
+    if (filters?.tenantId && !['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', ''].includes(filters.tenantId)) {
       brokers = brokers.filter(b => b.tenant_id === filters.tenantId);
       subBrokers = subBrokers.filter(sb => sb.tenant_id === filters.tenantId);
       clients = clients.filter(c => c.tenant_id === filters.tenantId);
     }
 
     if (isMaster) {
+      const candidateMasterIds = new Set([filters?.masterId, filters?.userId].filter(Boolean).map(v => String(v).trim().toLowerCase()));
+      const candidateMasterNames = new Set([filters?.masterName, filters?.name].filter(Boolean).map(v => String(v).trim().toLowerCase()));
       const matchedMasters = this.masters.filter(m =>
-        (filters?.email && m.email?.toLowerCase() === filters.email.toLowerCase()) ||
-        matchId(m.id, filters?.masterId || filters?.userId) ||
-        matchName(m.name, filters?.masterName || filters?.name)
+        (emailNorm && String(m.email || '').trim().toLowerCase() === emailNorm) ||
+        candidateMasterIds.has(String(m.id || '').trim().toLowerCase()) ||
+        candidateMasterIds.has(String(m.code || '').trim().toLowerCase()) ||
+        (nameNorm && String(m.name || '').trim().toLowerCase() === nameNorm) ||
+        candidateMasterNames.has(String(m.name || '').trim().toLowerCase()) ||
+        candidateMasterNames.has(String((m as any).company || '').trim().toLowerCase())
       );
-      const mIds = new Set([filters?.masterId, filters?.userId, ...matchedMasters.map(m => m.id)].filter(Boolean).map(v => String(v).toLowerCase()));
-      const mNames = new Set([filters?.masterName, filters?.name, ...matchedMasters.map(m => m.name)].filter(Boolean).map(v => String(v).toLowerCase()));
-      brokers = brokers.filter(b => mIds.has(String((b as any).master_id || (b as any).masterId || '').toLowerCase()) || mNames.has(String((b as any).master_name || (b as any).masterName || '').toLowerCase()));
-      const bIds = new Set(brokers.map(b => b.id.toLowerCase()));
-      subBrokers = subBrokers.filter(sb => mIds.has(String((sb as any).master_id || '').toLowerCase()) || bIds.has(String((sb as any).broker_id || (sb as any).brokerId || '').toLowerCase()));
-      const sbIds = new Set(subBrokers.map(sb => sb.id.toLowerCase()));
+      matchedMasters.forEach(m => {
+        if (m.id) candidateMasterIds.add(String(m.id).trim().toLowerCase());
+        if (m.name) candidateMasterNames.add(String(m.name).trim().toLowerCase());
+        if ((m as any).company) candidateMasterNames.add(String((m as any).company).trim().toLowerCase());
+      });
+
+      brokers = brokers.filter(b =>
+        hasMatch((b as any).master_id || (b as any).masterId, candidateMasterIds) ||
+        hasMatch((b as any).master_name || (b as any).masterName || (b as any).parentMaster || (b as any).master, candidateMasterNames)
+      );
+      const bIds = new Set(brokers.map(b => String(b.id).trim().toLowerCase()));
+      const bNames = new Set(brokers.map(b => String(b.name || '').trim().toLowerCase()).filter(Boolean));
+
+      subBrokers = subBrokers.filter(sb =>
+        hasMatch((sb as any).master_id || (sb as any).masterId, candidateMasterIds) ||
+        hasMatch((sb as any).master_name || (sb as any).masterName, candidateMasterNames) ||
+        hasMatch((sb as any).broker_id || (sb as any).brokerId, bIds) ||
+        hasMatch((sb as any).broker_name || (sb as any).brokerName || (sb as any).parentBroker, bNames)
+      );
+      const sbIds = new Set(subBrokers.map(sb => String(sb.id).trim().toLowerCase()));
+      const sbNames = new Set(subBrokers.map(sb => String(sb.name || '').trim().toLowerCase()).filter(Boolean));
+
       clients = clients.filter(c =>
-        mIds.has(String((c as any).master_id || (c as any).masterId || '').toLowerCase()) ||
-        mNames.has(String((c as any).master_name || (c as any).masterName || '').toLowerCase()) ||
-        bIds.has(String((c as any).broker_id || (c as any).brokerId || '').toLowerCase()) ||
-        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase())
+        hasMatch((c as any).master_id || (c as any).masterId, candidateMasterIds) ||
+        hasMatch((c as any).master_name || (c as any).masterName || (c as any).master, candidateMasterNames) ||
+        hasMatch((c as any).broker_id || (c as any).brokerId, bIds) ||
+        hasMatch((c as any).broker_name || (c as any).brokerName || (c as any).broker, bNames) ||
+        hasMatch(c.sub_broker_id || (c as any).subBrokerId, sbIds) ||
+        hasMatch(c.sub_broker_name || (c as any).subBrokerName || (c as any).subBroker, sbNames)
       );
     } else if (isBroker) {
+      const candidateBrokerIds = new Set([filters?.brokerId, filters?.userId].filter(Boolean).map(v => String(v).trim().toLowerCase()));
+      const candidateBrokerNames = new Set([filters?.brokerName, filters?.name].filter(Boolean).map(v => String(v).trim().toLowerCase()));
       const matchedBrokers = brokers.filter(b =>
-        (filters?.email && b.email?.toLowerCase() === filters.email.toLowerCase()) ||
-        matchId(b.id, filters?.brokerId || filters?.userId) ||
-        matchName(b.name, filters?.brokerName || filters?.name)
+        (emailNorm && String(b.email || '').trim().toLowerCase() === emailNorm) ||
+        candidateBrokerIds.has(String(b.id || '').trim().toLowerCase()) ||
+        candidateBrokerIds.has(String(b.code || '').trim().toLowerCase()) ||
+        (nameNorm && String(b.name || '').trim().toLowerCase() === nameNorm) ||
+        candidateBrokerNames.has(String(b.name || '').trim().toLowerCase()) ||
+        candidateBrokerNames.has(String((b as any).company || '').trim().toLowerCase())
       );
-      const bIds = new Set([filters?.brokerId, filters?.userId, ...matchedBrokers.map(b => b.id)].filter(Boolean).map(v => String(v).toLowerCase()));
-      const bNames = new Set([filters?.brokerName, filters?.name, ...matchedBrokers.map(b => b.name)].filter(Boolean).map(v => String(v).toLowerCase()));
+      matchedBrokers.forEach(b => {
+        if (b.id) candidateBrokerIds.add(String(b.id).trim().toLowerCase());
+        if (b.name) candidateBrokerNames.add(String(b.name).trim().toLowerCase());
+        if ((b as any).company) candidateBrokerNames.add(String((b as any).company).trim().toLowerCase());
+      });
+
       brokers = [];
-      subBrokers = subBrokers.filter(sb => bIds.has(String((sb as any).broker_id || (sb as any).brokerId || '').toLowerCase()) || bNames.has(String((sb as any).broker_name || (sb as any).brokerName || '').toLowerCase()));
-      const sbIds = new Set(subBrokers.map(sb => sb.id.toLowerCase()));
+      subBrokers = subBrokers.filter(sb =>
+        hasMatch((sb as any).broker_id || (sb as any).brokerId, candidateBrokerIds) ||
+        hasMatch((sb as any).broker_name || (sb as any).brokerName || (sb as any).parentBroker, candidateBrokerNames)
+      );
+      const sbIds = new Set(subBrokers.map(sb => String(sb.id).trim().toLowerCase()));
+      const sbNames = new Set(subBrokers.map(sb => String(sb.name || '').trim().toLowerCase()).filter(Boolean));
+
       clients = clients.filter(c =>
-        bIds.has(String((c as any).broker_id || (c as any).brokerId || '').toLowerCase()) ||
-        bNames.has(String((c as any).broker_name || (c as any).brokerName || '').toLowerCase()) ||
-        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase())
+        hasMatch((c as any).broker_id || (c as any).brokerId, candidateBrokerIds) ||
+        hasMatch((c as any).broker_name || (c as any).brokerName || (c as any).broker, candidateBrokerNames) ||
+        hasMatch(c.sub_broker_id || (c as any).subBrokerId, sbIds) ||
+        hasMatch(c.sub_broker_name || (c as any).subBrokerName || (c as any).subBroker, sbNames)
       );
     } else if (isSub) {
+      const candidateSubIds = new Set([filters?.subBrokerId, filters?.userId].filter(Boolean).map(v => String(v).trim().toLowerCase()));
+      const candidateSubNames = new Set([filters?.subBrokerName, filters?.name].filter(Boolean).map(v => String(v).trim().toLowerCase()));
       const matchedSubs = subBrokers.filter(sb =>
-        (filters?.email && sb.email?.toLowerCase() === filters.email.toLowerCase()) ||
-        matchId(sb.id, filters?.subBrokerId || filters?.userId) ||
-        matchName(sb.name, filters?.subBrokerName || filters?.name)
+        (emailNorm && String(sb.email || '').trim().toLowerCase() === emailNorm) ||
+        candidateSubIds.has(String(sb.id || '').trim().toLowerCase()) ||
+        candidateSubIds.has(String(sb.code || '').trim().toLowerCase()) ||
+        (nameNorm && String(sb.name || '').trim().toLowerCase() === nameNorm) ||
+        candidateSubNames.has(String(sb.name || '').trim().toLowerCase())
       );
-      const sbIds = new Set([filters?.subBrokerId, filters?.userId, ...matchedSubs.map(sb => sb.id)].filter(Boolean).map(v => String(v).toLowerCase()));
-      const sbNames = new Set([filters?.subBrokerName, filters?.name, ...matchedSubs.map(sb => sb.name)].filter(Boolean).map(v => String(v).toLowerCase()));
+      matchedSubs.forEach(sb => {
+        if (sb.id) candidateSubIds.add(String(sb.id).trim().toLowerCase());
+        if (sb.name) candidateSubNames.add(String(sb.name).trim().toLowerCase());
+      });
+
       brokers = [];
       subBrokers = [];
       clients = clients.filter(c =>
-        sbIds.has(String(c.sub_broker_id || (c as any).subBrokerId || '').toLowerCase()) ||
-        sbNames.has(String(c.sub_broker_name || (c as any).subBrokerName || '').toLowerCase())
+        hasMatch(c.sub_broker_id || (c as any).subBrokerId, candidateSubIds) ||
+        hasMatch(c.sub_broker_name || (c as any).subBrokerName || (c as any).subBroker, candidateSubNames)
       );
     }
 

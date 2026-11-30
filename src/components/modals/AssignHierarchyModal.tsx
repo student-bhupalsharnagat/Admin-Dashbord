@@ -175,14 +175,14 @@ export const AssignHierarchyModal: React.FC<AssignHierarchyModalProps> = ({
       }
 
       const clientName = client.name || client.id;
+      onClose();
       if (onNotify) {
         onNotify(`Hierarchy assigned & synced for ${clientName}`, 'success');
       }
 
       if (onSuccess) {
-        onSuccess();
+        void Promise.resolve(onSuccess()).catch(() => {});
       }
-      onClose();
     } catch (err: any) {
       console.error('[AssignHierarchyModal] Error:', err);
       setErrorMessage(err.message || 'An error occurred while updating hierarchy.');

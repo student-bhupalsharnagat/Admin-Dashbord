@@ -33,6 +33,7 @@ import {
 import { Master, Broker, SubBroker, Client, Tenant } from '../types';
 import { ClientDetailView } from '../components/clients/ClientDetailView';
 import { AssignHierarchyModal } from '../components/modals/AssignHierarchyModal';
+import { apiFetch } from '../utils/api';
 
 export interface HierarchyViewsProps {
   level: 'masters' | 'brokers' | 'sub-brokers' | 'clients' | 'tree';
@@ -1177,7 +1178,7 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
     setIsReassigning(true);
     setReassignError('');
     try {
-      const res = await fetch(`/api/admin/brokers/${selectedEntity.id}/reassign`, {
+      const res = await apiFetch(`/api/admin/brokers/${encodeURIComponent(selectedEntity.id)}/reassign`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ masterId: reassignTargetId })
@@ -1186,9 +1187,12 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
       if (!res.ok) throw new Error(data.message || data.error || 'Failed to reassign broker');
 
       const targetMaster = mastersList.find(m => m.id === reassignTargetId);
-      const masterName = targetMaster?.name || reassignTargetId;
+      const masterName = targetMaster?.name || data?.broker?.masterName || reassignTargetId;
+      const targetEntityId = selectedEntity.id;
+      const targetEntityName = selectedEntity.name;
+
       setBrokersList(prev =>
-        prev.map(b => b.id === selectedEntity.id ? {
+        prev.map(b => b.id === targetEntityId ? {
           ...b,
           master_id: reassignTargetId,
           masterId: reassignTargetId,
@@ -1197,10 +1201,29 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           parentMaster: masterName
         } : b)
       );
-      notify(`Broker ${selectedEntity.name} reassigned to Master ${masterName}`, 'success');
+      setSubBrokersList(prev =>
+        prev.map(sb => ((sb as any).broker_id === targetEntityId || (sb as any).brokerId === targetEntityId) ? {
+          ...sb,
+          master_id: reassignTargetId,
+          masterId: reassignTargetId,
+          master_name: masterName,
+          masterName: masterName
+        } : sb)
+      );
+      setClientsList(prev =>
+        prev.map(c => ((c as any).broker_id === targetEntityId || (c as any).brokerId === targetEntityId) ? {
+          ...c,
+          master_id: reassignTargetId,
+          masterId: reassignTargetId,
+          master_name: masterName,
+          masterName: masterName,
+          master: masterName
+        } : c)
+      );
       setModalType(null);
       setSelectedEntity(null);
-      onRefresh?.();
+      notify(`Broker ${targetEntityName} reassigned to Master ${masterName}`, 'success');
+      if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
     } catch (err: any) {
       setReassignError(err.message || 'Error reassigning broker');
       notify(err.message || 'Error reassigning broker', 'warning');
@@ -1215,7 +1238,7 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
     setIsReassigning(true);
     setReassignError('');
     try {
-      const res = await fetch(`/api/admin/sub-brokers/${selectedEntity.id}/reassign`, {
+      const res = await apiFetch(`/api/admin/sub-brokers/${encodeURIComponent(selectedEntity.id)}/reassign`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ brokerId: reassignTargetId })
@@ -1224,21 +1247,40 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
       if (!res.ok) throw new Error(data.message || data.error || 'Failed to reassign sub-broker');
 
       const targetBroker = brokersList.find(b => b.id === reassignTargetId);
-      const brokerName = targetBroker?.name || reassignTargetId;
+      const brokerName = targetBroker?.name || data?.subBroker?.brokerName || reassignTargetId;
+      const parentMasterId = (targetBroker as any)?.master_id || (targetBroker as any)?.masterId || data?.subBroker?.masterId;
+      const parentMasterName = (targetBroker as any)?.master_name || (targetBroker as any)?.masterName || data?.subBroker?.masterName;
+      const targetEntityId = selectedEntity.id;
+      const targetEntityName = selectedEntity.name;
+
       setSubBrokersList(prev =>
-        prev.map(sb => sb.id === selectedEntity.id ? {
+        prev.map(sb => sb.id === targetEntityId ? {
           ...sb,
           broker_id: reassignTargetId,
           brokerId: reassignTargetId,
           broker_name: brokerName,
           brokerName: brokerName,
-          parentBroker: brokerName
+          parentBroker: brokerName,
+          ...(parentMasterId ? { master_id: parentMasterId, masterId: parentMasterId } : {}),
+          ...(parentMasterName ? { master_name: parentMasterName, masterName: parentMasterName } : {})
         } : sb)
       );
-      notify(`Sub-Broker ${selectedEntity.name} reassigned to Broker ${brokerName}`, 'success');
+      setClientsList(prev =>
+        prev.map(c => ((c as any).sub_broker_id === targetEntityId || (c as any).subBrokerId === targetEntityId) ? {
+          ...c,
+          broker_id: reassignTargetId,
+          brokerId: reassignTargetId,
+          broker_name: brokerName,
+          brokerName: brokerName,
+          broker: brokerName,
+          ...(parentMasterId ? { master_id: parentMasterId, masterId: parentMasterId } : {}),
+          ...(parentMasterName ? { master_name: parentMasterName, masterName: parentMasterName, master: parentMasterName } : {})
+        } : c)
+      );
       setModalType(null);
       setSelectedEntity(null);
-      onRefresh?.();
+      notify(`Sub-Broker ${targetEntityName} reassigned to Broker ${brokerName}`, 'success');
+      if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
     } catch (err: any) {
       setReassignError(err.message || 'Error reassigning sub-broker');
       notify(err.message || 'Error reassigning sub-broker', 'warning');
@@ -3383,10 +3425,10 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           brokers={brokersList}
           subBrokers={subBrokersList}
           currentUser={currentUser}
-          onSuccess={async () => {
+          onSuccess={() => {
             setModalType(null);
             setSelectedEntity(null);
-            if (onRefresh) await onRefresh();
+            if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
           }}
           onNotify={notify}
         />

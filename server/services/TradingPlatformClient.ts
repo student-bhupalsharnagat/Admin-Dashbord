@@ -1526,6 +1526,8 @@ export class TradingPlatformClient {
     action: 'created' | 'updated' | 'status_updated' | 'deleted' | 'UPSERT' | 'DELETE' | 'STATUS_CHANGE' | 'PASSWORD_RESET' | string;
     tenantId?: string;
     node: any;
+    timeoutMs?: number;
+    retries?: number;
   }): Promise<S2SResponse> {
     const outboundTenantId = await this.resolveOutboundTenantId(data.tenantId || data.node?.tenantId || data.node?.tenant_id);
     const n = data.node || {};
@@ -1623,6 +1625,8 @@ export class TradingPlatformClient {
     const idempotencyKey = `hrc_${data.type}_${normalizedNode.id || Date.now()}_${Date.now()}`;
 
     const targetUserPanelUrl = this.userPanelBaseUrl || TradingPlatformClient.DEFAULT_USER_PANEL_URL;
+    const syncTimeoutMs = data.timeoutMs ?? 3500;
+    const syncRetries = data.retries !== undefined ? data.retries : 1;
 
     const [tpResult, upResult] = await Promise.all([
       this.request({
@@ -1631,7 +1635,8 @@ export class TradingPlatformClient {
         body: syncBody,
         tenantId: outboundTenantId,
         idempotencyKey,
-        retries: 2
+        timeoutMs: syncTimeoutMs,
+        retries: syncRetries
       }).catch(err => {
         console.error(`[TradingPlatformClient] S2S Trading Platform hierarchy sync ERROR for ${data.type} ${normalizedNode.id}:`, err?.message || err);
         return { success: false, statusCode: 503, data: null, correlationId: '', latencyMs: 0, error: err?.message } as S2SResponse;
@@ -1642,7 +1647,7 @@ export class TradingPlatformClient {
             '/api/internal/v1/hierarchy/sync',
             syncBody,
             outboundTenantId,
-            { idempotencyKey: `${idempotencyKey}_up`, retries: 2 }
+            { idempotencyKey: `${idempotencyKey}_up`, timeoutMs: syncTimeoutMs, retries: syncRetries }
           ).catch(err => {
             console.error(`[TradingPlatformClient] S2S User Panel hierarchy sync ERROR for ${data.type} ${normalizedNode.id}:`, err?.message || err);
             return { success: false, statusCode: 503, data: null, correlationId: '', latencyMs: 0, error: err?.message } as S2SResponse;
