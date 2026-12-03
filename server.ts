@@ -21,7 +21,8 @@ import {
   filterBrokersForUser,
   filterSubBrokersForUser,
   filterClientsForUser,
-  filterClientScopedItems
+  filterClientScopedItems,
+  getHierarchyFilter
 } from './server/auth/hierarchyFilter.ts';
 import {
   hashPassword,
@@ -70,12 +71,32 @@ async function ensureHierarchyColumns(): Promise<void> {
       query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`),
       query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`),
       query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`),
+      query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`),
+      query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)`),
+      query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS client_code VARCHAR(64)`),
+      query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS hierarchy_id VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_id VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_name VARCHAR(255)`)
+    ]);
+    await Promise.allSettled([
+      query(`CREATE INDEX IF NOT EXISTS idx_users_lower_email ON users (LOWER(email))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_users_lower_id ON users (LOWER(id))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_users_lower_hierarchy_id ON users (LOWER(hierarchy_id))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_users_lower_client_code ON users (LOWER(client_code))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_clients_lower_email ON clients (LOWER(email))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_clients_lower_id ON clients (LOWER(id))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_clients_lower_client_code ON clients (LOWER(client_code))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_clients_created_at_desc ON clients (created_at DESC)`),
+      query(`CREATE INDEX IF NOT EXISTS idx_masters_lower_email ON masters (LOWER(email))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_masters_lower_id ON masters (LOWER(id))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_brokers_lower_email ON brokers (LOWER(email))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_brokers_lower_id ON brokers (LOWER(id))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_sub_brokers_lower_email ON sub_brokers (LOWER(email))`),
+      query(`CREATE INDEX IF NOT EXISTS idx_sub_brokers_lower_id ON sub_brokers (LOWER(id))`)
     ]);
     hierarchyColumnsEnsured = true;
   } catch {
@@ -351,7 +372,12 @@ async function startServer() {
   // (Handles S2S control commands with HMAC signature verification)
   // ----------------------------------------------------
   const verifyS2S = (req: any, res: any, next: any) => {
-    const rawBody = req.rawBody || (req.body ? JSON.stringify(req.body) : '');
+    const methodUpper = String(req.method || 'GET').toUpperCase();
+    const rawBody = req.rawBody !== undefined
+      ? req.rawBody
+      : (methodUpper === 'GET' || methodUpper === 'HEAD'
+          ? ''
+          : (req.body && Object.keys(req.body).length > 0 ? JSON.stringify(req.body) : ''));
     const verification = tradingPlatformClient.verifyInternalS2S(req.headers as any, req.method, req.path, rawBody);
     if (!verification.valid) {
       return res.status(verification.statusCode || 401).json({
@@ -1075,9 +1101,27 @@ async function startServer() {
         `, [`usr_client_${id.replace(/[^a-z0-9]/gi, '')}`, tenantId, name, cleanEmail, status, resolvedPasswordHash, phoneClean, id, status === 'SUSPENDED', clientCode]).catch(e => console.warn('[Hierarchy Sync] Client user insert warning:', e.message));
       }
 
-      clearDashboardCache();
-      (activeTradingDataProvider as any).clearCache?.();
-      tradingPlatformClient.clearCache();
+      clearDashboardCache('metrics:');
+      if (normalizedRole === 'CLIENT') {
+        const syncedClientPatch = {
+          id,
+          name,
+          email: cleanEmail,
+          phone: phoneClean,
+          status,
+          account: status,
+          master_id: masterId,
+          masterId,
+          broker_id: brokerId,
+          brokerId,
+          sub_broker_id: subBrokerId,
+          subBrokerId
+        };
+        (activeTradingDataProvider as any).upsertClientInCache?.(syncedClientPatch);
+        patchResponseCacheEntity(syncedClientPatch);
+      } else {
+        (activeTradingDataProvider as any).clearCache?.();
+      }
 
       const broadcastEvent = normalizedRole === 'CLIENT' ? 'client.registered' : (normalizedRole === 'MASTER' ? 'master.added' : 'broker.added');
       const broadcastPayload = {
@@ -1128,7 +1172,14 @@ async function startServer() {
     }
   });
 
-  // 12. Internal Credential Lookup Endpoint (JIT verification for Trading Platform & User Panel)
+  // 12. Internal Credential Lookup Endpoint (<100ms direct indexed SQL across all hierarchy tables)
+  let cachedDefaultPasswordHash: string | null = null;
+  const getDefaultPasswordHash = async (): Promise<string> => {
+    if (cachedDefaultPasswordHash) return cachedDefaultPasswordHash;
+    cachedDefaultPasswordHash = await hashPassword('Password@123');
+    return cachedDefaultPasswordHash;
+  };
+
   app.post(['/api/internal/v1/auth/lookup-credential', '/api/internal/auth/lookup-credential'], verifyS2S, async (req, res) => {
     try {
       const identifier = String(req.body?.identifier || req.body?.email || req.body?.id || req.body?.userId || req.body?.clientCode || req.body?.phone || '').trim();
@@ -1138,10 +1189,13 @@ async function startServer() {
 
       const cleanLower = identifier.toLowerCase();
       const cleanDigits = identifier.replace(/\D/g, '');
-      const phoneParam = cleanDigits.length >= 7 ? cleanDigits.slice(-10) : 'NOMATCH';
+      const isPhoneSearch = cleanDigits.length >= 7 && !identifier.includes('@') && !/^[a-z]{2,5}[-_]/i.test(identifier);
+      const phoneParam = isPhoneSearch ? cleanDigits.slice(-10) : '';
+      const phoneClause = isPhoneSearch
+        ? ` OR (phone IS NOT NULL AND (phone = $2 OR RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $3))`
+        : '';
 
-      // 1. Query users table
-      const userRes = await query<{
+      const userQuery = query<{
         id: string;
         tenant_id: string | null;
         name: string;
@@ -1161,14 +1215,11 @@ async function startServer() {
            OR LOWER(id) = $1
            OR (hierarchy_id IS NOT NULL AND LOWER(hierarchy_id) = $1)
            OR (client_code IS NOT NULL AND LOWER(client_code) = $1)
-           OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
+           ${phoneClause}
         LIMIT 1
-      `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
+      `, isPhoneSearch ? [cleanLower, identifier, phoneParam] : [cleanLower]).catch(() => ({ rows: [] }));
 
-      let user = userRes.rows[0];
-
-      // 2. Query masters table
-      const masterRes = await query<any>(`
+      const masterQuery = query<any>(`
         SELECT id, tenant_id, name, company, code, referral_code, email, phone, status,
                password_hash, commission_share, commission
         FROM masters
@@ -1176,13 +1227,11 @@ async function startServer() {
            OR LOWER(id) = $1
            OR LOWER(code) = $1
            OR (referral_code IS NOT NULL AND LOWER(referral_code) = $1)
-           OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
+           ${phoneClause}
         LIMIT 1
-      `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      let masterRow = masterRes.rows[0];
+      `, isPhoneSearch ? [cleanLower, identifier, phoneParam] : [cleanLower]).catch(() => ({ rows: [] }));
 
-      // 3. Query brokers table
-      const brokerRes = await query<any>(`
+      const brokerQuery = query<any>(`
         SELECT id, tenant_id, master_id, master_name, name, company, code, referral_code, email, phone, status,
                password_hash, commission_share, commission
         FROM brokers
@@ -1190,13 +1239,11 @@ async function startServer() {
            OR LOWER(id) = $1
            OR LOWER(code) = $1
            OR (referral_code IS NOT NULL AND LOWER(referral_code) = $1)
-           OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
+           ${phoneClause}
         LIMIT 1
-      `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      let brokerRow = brokerRes.rows[0];
+      `, isPhoneSearch ? [cleanLower, identifier, phoneParam] : [cleanLower]).catch(() => ({ rows: [] }));
 
-      // 4. Query sub_brokers table
-      const subBrokerRes = await query<any>(`
+      const subBrokerQuery = query<any>(`
         SELECT id, tenant_id, broker_id, broker_name, master_id, name, code, referral_code, email, phone, status,
                password_hash, commission_share, commission
         FROM sub_brokers
@@ -1204,22 +1251,33 @@ async function startServer() {
            OR LOWER(id) = $1
            OR LOWER(code) = $1
            OR (referral_code IS NOT NULL AND LOWER(referral_code) = $1)
-           OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
+           ${phoneClause}
         LIMIT 1
-      `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
-      let subBrokerRow = subBrokerRes.rows[0];
+      `, isPhoneSearch ? [cleanLower, identifier, phoneParam] : [cleanLower]).catch(() => ({ rows: [] }));
 
-      // 5. Query clients table
-      const clientRes = await query<any>(`
+      const clientQuery = query<any>(`
         SELECT id, tenant_id, sub_broker_id, sub_broker_name, broker_id, broker_name, master_id, master_name,
                client_code, name, email, phone, status, balance, password_hash
         FROM clients
         WHERE LOWER(email) = $1
            OR LOWER(id) = $1
            OR (client_code IS NOT NULL AND LOWER(client_code) = $1)
-           OR ($2 <> '' AND phone IS NOT NULL AND RIGHT(REGEXP_REPLACE(phone, '[^0-9]', '', 'g'), 10) = $2)
+           ${phoneClause}
         LIMIT 1
-      `, [cleanLower, phoneParam]).catch(() => ({ rows: [] }));
+      `, isPhoneSearch ? [cleanLower, identifier, phoneParam] : [cleanLower]).catch(() => ({ rows: [] }));
+
+      const [userRes, masterRes, brokerRes, subBrokerRes, clientRes] = await Promise.all([
+        userQuery,
+        masterQuery,
+        brokerQuery,
+        subBrokerQuery,
+        clientQuery
+      ]);
+
+      const user = userRes.rows[0];
+      let masterRow = masterRes.rows[0];
+      let brokerRow = brokerRes.rows[0];
+      let subBrokerRow = subBrokerRes.rows[0];
       let clientRow = clientRes.rows[0];
 
       if (!user && !masterRow && !brokerRow && !subBrokerRow && !clientRow) {
@@ -1227,12 +1285,11 @@ async function startServer() {
       }
 
       // Fallback canonical entity resolution via matched user's email / hierarchy_id
-      // Guarantees users.id UUID is never used in place of canonical masters.id / brokers.id / sub_brokers.id
-      if (user) {
+      if (user && !masterRow && !brokerRow && !subBrokerRow && !clientRow) {
         const uEmail = (user.email || '').trim().toLowerCase();
         const uHierId = (user.hierarchy_id || '').trim().toLowerCase();
         const uRole = String(user.role || '').toUpperCase();
-        if (!masterRow && (uRole === 'MASTER' || uRole === 'MASTER_ADMIN')) {
+        if (uRole === 'MASTER' || uRole === 'MASTER_ADMIN') {
           const mFallback = await query<any>(
             `SELECT id, tenant_id, name, company, code, referral_code, email, phone, status,
                     password_hash, commission_share, commission
@@ -1242,8 +1299,7 @@ async function startServer() {
             [uEmail, uHierId]
           ).catch(() => ({ rows: [] }));
           if (mFallback.rows[0]) masterRow = mFallback.rows[0];
-        }
-        if (!brokerRow && (uRole === 'BROKER' || uRole === 'BROKER_ADMIN')) {
+        } else if (uRole === 'BROKER' || uRole === 'BROKER_ADMIN') {
           const bFallback = await query<any>(
             `SELECT id, tenant_id, master_id, master_name, name, company, code, referral_code, email, phone, status,
                     password_hash, commission_share, commission
@@ -1253,8 +1309,7 @@ async function startServer() {
             [uEmail, uHierId]
           ).catch(() => ({ rows: [] }));
           if (bFallback.rows[0]) brokerRow = bFallback.rows[0];
-        }
-        if (!subBrokerRow && uRole === 'SUB_BROKER') {
+        } else if (uRole === 'SUB_BROKER') {
           const sbFallback = await query<any>(
             `SELECT id, tenant_id, broker_id, broker_name, master_id, name, code, referral_code, email, phone, status,
                     password_hash, commission_share, commission
@@ -1264,8 +1319,7 @@ async function startServer() {
             [uEmail, uHierId]
           ).catch(() => ({ rows: [] }));
           if (sbFallback.rows[0]) subBrokerRow = sbFallback.rows[0];
-        }
-        if (!clientRow && (uRole === 'CLIENT' || uRole === 'TRADER_CLIENT')) {
+        } else if (uRole === 'CLIENT' || uRole === 'TRADER_CLIENT') {
           const cFallback = await query<any>(
             `SELECT id, tenant_id, sub_broker_id, sub_broker_name, broker_id, broker_name, master_id, master_name,
                     client_code, name, email, phone, status, balance, password_hash
@@ -1278,7 +1332,6 @@ async function startServer() {
         }
       }
 
-      // Determine entity identity and role
       const entity = masterRow || brokerRow || subBrokerRow || clientRow;
       const targetId = entity ? entity.id : (user?.hierarchy_id || user?.id);
 
@@ -1296,16 +1349,9 @@ async function startServer() {
       const resolvedStatus = entity?.status || user?.status || 'ACTIVE';
       const resolvedTenantId = entity?.tenant_id || user?.tenant_id || 'TNT-001';
 
-      // Password hash fallback
-      let resolvedPasswordHash = entity?.password_hash || user?.password_hash;
-      if (!resolvedPasswordHash) {
-        resolvedPasswordHash = await hashPassword('Password@123');
-      }
-
-      // Referral code resolution
+      const resolvedPasswordHash = entity?.password_hash || user?.password_hash || await getDefaultPasswordHash();
       const referralCode = entity?.referral_code || entity?.code || entity?.client_code || user?.client_code || null;
 
-      // Lineage resolution (canonical IDs + Names)
       let masterId: string | null = null;
       let masterName: string | null = null;
       let brokerId: string | null = null;
@@ -1336,10 +1382,6 @@ async function startServer() {
           if (bCheck.rows[0]?.master_id && !masterId) masterId = bCheck.rows[0].master_id;
           if (bCheck.rows[0]?.master_name && !masterName) masterName = bCheck.rows[0].master_name;
         }
-        if (masterId && !masterName) {
-          const mCheck = await query<any>('SELECT name FROM masters WHERE id = $1 LIMIT 1', [masterId]).catch(() => ({ rows: [] }));
-          if (mCheck.rows[0]?.name) masterName = mCheck.rows[0].name;
-        }
         const commVal = brokerRow?.commission_share ?? brokerRow?.commission;
         commissionShare = commVal !== null && commVal !== undefined ? (typeof commVal === 'number' ? commVal : parseFloat(String(commVal).replace(/[^0-9.]/g, '')) || 40) : 40;
       } else if (resolvedRole === 'SUB_BROKER' || subBrokerRow) {
@@ -1348,41 +1390,25 @@ async function startServer() {
         brokerId = subBrokerRow?.broker_id || null;
         brokerName = subBrokerRow?.broker_name || null;
         masterId = subBrokerRow?.master_id || null;
-        if (!brokerId || !masterId || !brokerName) {
+        if ((!brokerId || !masterId || !brokerName || !masterName) && (subBrokerId || brokerId)) {
           const sbCheck = await query<any>(
-            `SELECT sb.broker_id, COALESCE(sb.broker_name, b.name) as broker_name, COALESCE(sb.master_id, b.master_id) as master_id
+            `SELECT sb.broker_id, COALESCE(sb.broker_name, b.name) as broker_name,
+                    COALESCE(sb.master_id, b.master_id) as master_id,
+                    COALESCE(b.master_name, m.name) as master_name
              FROM sub_brokers sb
              LEFT JOIN brokers b ON sb.broker_id = b.id
+             LEFT JOIN masters m ON COALESCE(sb.master_id, b.master_id) = m.id
              WHERE sb.id = $1 LIMIT 1`,
             [subBrokerId]
           ).catch(() => ({ rows: [] }));
           if (sbCheck.rows[0]?.broker_id && !brokerId) brokerId = sbCheck.rows[0].broker_id;
           if (sbCheck.rows[0]?.broker_name && !brokerName) brokerName = sbCheck.rows[0].broker_name;
           if (sbCheck.rows[0]?.master_id && !masterId) masterId = sbCheck.rows[0].master_id;
-        }
-        if ((!masterId || !masterName) && brokerId) {
-          const parentB = await query<any>(
-            `SELECT b.master_id, COALESCE(b.master_name, m.name) as master_name
-             FROM brokers b
-             LEFT JOIN masters m ON b.master_id = m.id
-             WHERE b.id = $1 LIMIT 1`,
-            [brokerId]
-          ).catch(() => ({ rows: [] }));
-          if (parentB.rows[0]?.master_id && !masterId) masterId = parentB.rows[0].master_id;
-          if (parentB.rows[0]?.master_name && !masterName) masterName = parentB.rows[0].master_name;
-        }
-        if (masterId && !masterName) {
-          const mCheck = await query<any>('SELECT name FROM masters WHERE id = $1 LIMIT 1', [masterId]).catch(() => ({ rows: [] }));
-          if (mCheck.rows[0]?.name) masterName = mCheck.rows[0].name;
+          if (sbCheck.rows[0]?.master_name && !masterName) masterName = sbCheck.rows[0].master_name;
         }
         const commVal = subBrokerRow?.commission_share ?? subBrokerRow?.commission;
         commissionShare = commVal !== null && commVal !== undefined ? (typeof commVal === 'number' ? commVal : parseFloat(String(commVal).replace(/[^0-9.]/g, '')) || 20) : 20;
       } else {
-        // CLIENT
-        if (!clientRow) {
-          const cRes = await query<any>('SELECT master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, balance, client_code FROM clients WHERE id = $1 OR client_code = $1 OR LOWER(email) = LOWER($2) LIMIT 1', [targetId, resolvedEmail]).catch(() => ({ rows: [] }));
-          clientRow = cRes.rows[0];
-        }
         if (clientRow) {
           masterId = clientRow.master_id || null;
           masterName = clientRow.master_name || null;
@@ -1394,8 +1420,8 @@ async function startServer() {
         }
       }
 
-      // Ensure users table row exists with current credentials and canonical hierarchy_id
-      await query(`
+      // Async background user & hash backfill so lookup latency stays <100ms
+      void query(`
         INSERT INTO users (
           id, tenant_id, name, email, role, status, password_hash, phone,
           hierarchy_level, hierarchy_id, is_suspended, client_code, updated_at
@@ -1423,12 +1449,11 @@ async function startServer() {
         entity?.client_code || user?.client_code || null
       ]).catch(() => {});
 
-      // If entity password_hash was missing, backfill it
       if (entity && !entity.password_hash && resolvedPasswordHash) {
-        if (masterRow) await query('UPDATE masters SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
-        else if (brokerRow) await query('UPDATE brokers SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
-        else if (subBrokerRow) await query('UPDATE sub_brokers SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
-        else if (clientRow) await query('UPDATE clients SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
+        if (masterRow) void query('UPDATE masters SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
+        else if (brokerRow) void query('UPDATE brokers SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
+        else if (subBrokerRow) void query('UPDATE sub_brokers SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
+        else if (clientRow) void query('UPDATE clients SET password_hash = $1 WHERE id = $2', [resolvedPasswordHash, targetId]).catch(() => {});
       }
 
       res.status(200).json({
@@ -1458,6 +1483,103 @@ async function startServer() {
     } catch (err: any) {
       console.error('[POST /api/internal/v1/auth/lookup-credential] Error:', err);
       res.status(500).json({ error: 'LOOKUP_FAILED', message: err.message });
+    }
+  });
+
+  // 12b. Internal Authoritative Client Export Endpoint (for Trading-Platform recovery / reconciliation)
+  app.get(['/api/internal/v1/auth/export-clients', '/api/internal/auth/export-clients'], verifyInternalS2S, async (req, res) => {
+    try {
+      await ensureHierarchyColumns();
+      const limit = Math.min(1000, Math.max(1, parseInt(String(req.query.limit || '200'), 10) || 200));
+      const offset = Math.max(0, parseInt(String(req.query.offset || '0'), 10) || 0);
+      const rawTenant = typeof req.query.tenantId === 'string' ? req.query.tenantId.trim() : '';
+      const defaultTenants = new Set(['', 'vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS']);
+      const useTenantFilter = Boolean(rawTenant && !defaultTenants.has(rawTenant));
+
+      const whereSql = useTenantFilter
+        ? `WHERE COALESCE(c.id, '') NOT ILIKE 'mock_%' AND c.tenant_id = $1`
+        : `WHERE COALESCE(c.id, '') NOT ILIKE 'mock_%'`;
+      const baseParams = useTenantFilter ? [rawTenant] : [];
+      const limitIdx = baseParams.length + 1;
+      const offsetIdx = baseParams.length + 2;
+
+      const [countRes, rowsRes] = await Promise.all([
+        query<{ total: string }>(`SELECT COUNT(*) as total FROM clients c ${whereSql}`, baseParams),
+        query<any>(`
+          SELECT
+            c.id,
+            c.client_code,
+            c.tenant_id,
+            c.name,
+            c.email,
+            c.phone,
+            c.status,
+            c.balance,
+            c.password_hash,
+            c.referral_code,
+            c.created_at,
+            COALESCE(NULLIF(c.master_id, ''), b.master_id, sb.master_id, m.id) as resolved_master_id,
+            COALESCE(NULLIF(c.master_name, ''), m.name, b.master_name) as resolved_master_name,
+            COALESCE(NULLIF(c.broker_id, ''), sb.broker_id, b.id) as resolved_broker_id,
+            COALESCE(NULLIF(c.broker_name, ''), b.name, sb.broker_name) as resolved_broker_name,
+            NULLIF(c.sub_broker_id, '') as resolved_sub_broker_id,
+            COALESCE(NULLIF(c.sub_broker_name, ''), sb.name) as resolved_sub_broker_name,
+            COALESCE(NULLIF(c.referral_code, ''), sb.referral_code, b.referral_code, m.referral_code, c.client_code) as resolved_referral_code,
+            CASE
+              WHEN c.password_hash IS NOT NULL AND c.password_hash <> '' THEN c.password_hash
+              ELSE (
+                SELECT u.password_hash
+                FROM users u
+                WHERE u.hierarchy_id = c.id
+                   OR u.id = c.id
+                   OR (c.email IS NOT NULL AND c.email <> '' AND LOWER(u.email) = LOWER(c.email))
+                ORDER BY u.updated_at DESC NULLS LAST
+                LIMIT 1
+              )
+            END as resolved_password_hash
+          FROM clients c
+          LEFT JOIN sub_brokers sb ON c.sub_broker_id = sb.id
+          LEFT JOIN brokers b ON COALESCE(NULLIF(c.broker_id, ''), sb.broker_id) = b.id
+          LEFT JOIN masters m ON COALESCE(NULLIF(c.master_id, ''), b.master_id, sb.master_id) = m.id
+          ${whereSql}
+          ORDER BY c.created_at ASC, c.id ASC
+          LIMIT $${limitIdx} OFFSET $${offsetIdx}
+        `, [...baseParams, limit, offset])
+      ]);
+
+      const total = parseInt(String(countRes.rows[0]?.total || '0'), 10) || 0;
+      const clients = rowsRes.rows.map((r: any) => ({
+        id: r.id,
+        userId: r.client_code || r.id,
+        clientCode: r.client_code || r.id,
+        name: r.name,
+        email: r.email ? String(r.email).trim().toLowerCase() : '',
+        phone: r.phone || '',
+        passwordHash: r.resolved_password_hash || null,
+        status: (r.status || 'ACTIVE').toUpperCase(),
+        balance: parseFloat(String(r.balance ?? '0')) || 0,
+        masterId: r.resolved_master_id || null,
+        masterName: r.resolved_master_name || null,
+        brokerId: r.resolved_broker_id || null,
+        brokerName: r.resolved_broker_name || null,
+        subBrokerId: r.resolved_sub_broker_id || null,
+        subBrokerName: r.resolved_sub_broker_name || null,
+        referralCode: r.resolved_referral_code || null,
+        tenantId: r.tenant_id || 'TNT-001',
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : null
+      }));
+
+      res.status(200).json({
+        success: true,
+        clients,
+        total,
+        limit,
+        offset,
+        hasMore: offset + clients.length < total
+      });
+    } catch (err: any) {
+      console.error('[GET /api/internal/v1/auth/export-clients] Error:', err);
+      res.status(500).json({ success: false, error: 'EXPORT_CLIENTS_FAILED', message: err.message });
     }
   });
 
@@ -2328,7 +2450,43 @@ async function startServer() {
       if (k.startsWith(prefix)) responseWindowCache.delete(k);
     }
   };
-  adminEventBus.on('live-event', () => clearDashboardCache());
+  const patchResponseCacheEntity = (entityPatch: any) => {
+    const id = String(entityPatch?.id || '').trim();
+    const code = String(entityPatch?.client_code || entityPatch?.clientCode || '').trim();
+    if (!id && !code) return;
+    for (const entry of responseWindowCache.values()) {
+      const p = entry.payload;
+      if (Array.isArray(p)) {
+        const idx = p.findIndex((item: any) =>
+          (id && (item.id === id || item.client_code === id)) || (code && item.client_code === code)
+        );
+        if (idx >= 0) p[idx] = { ...p[idx], ...entityPatch };
+      } else if (p && Array.isArray(p.clients)) {
+        const idx = p.clients.findIndex((item: any) =>
+          (id && (item.id === id || item.client_code === id)) || (code && item.client_code === code)
+        );
+        if (idx >= 0) p.clients[idx] = { ...p.clients[idx], ...entityPatch };
+      }
+    }
+  };
+  const removeResponseCacheEntity = (entityId: string) => {
+    const cleanId = String(entityId || '').trim();
+    if (!cleanId) return;
+    const isMatch = (item: any) => item?.id === cleanId || item?.client_code === cleanId || item?.clientCode === cleanId;
+    for (const entry of responseWindowCache.values()) {
+      const p = entry.payload;
+      if (Array.isArray(p)) {
+        entry.payload = p.filter((item: any) => !isMatch(item));
+      } else if (p && Array.isArray(p.clients)) {
+        const before = p.clients.length;
+        p.clients = p.clients.filter((item: any) => !isMatch(item));
+        if (p.clients.length < before && typeof p.total === 'number') {
+          p.total = Math.max(0, p.total - 1);
+        }
+      }
+    }
+  };
+  adminEventBus.on('live-event', () => clearDashboardCache('metrics:'));
 
   async function getCachedEndpointPayload<T>(
     cacheKey: string,
@@ -3055,7 +3213,7 @@ async function startServer() {
         password: req.body.password,
         phone: master.phone || req.body.phone
       });
-      await notifyHierarchyChange('master', 'UPSERT', {
+      void notifyHierarchyChange('master', 'UPSERT', {
         ...master,
         masterId: master.id,
         brokerId: null,
@@ -3063,36 +3221,26 @@ async function startServer() {
         role: 'MASTER',
         status: master.status || 'ACTIVE',
         referralCode: master.referralCode || master.code || null
-      }, passwordHash);
-      await writeSecurityAuditLog({
+      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[POST /api/admin/masters] Background S2S sync warning:', err?.message || err));
+      void writeSecurityAuditLog({
         tenantId: master.tenant_id,
         userName: user.name,
         action: 'MASTER_CREATED',
         module: 'HIERARCHY',
         details: `Created master account ${master.name} (${master.id})`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
       res.status(201).json(master);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
   });
 
-  app.put(['/api/admin/masters/:id', '/api/masters/:id'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), async (req, res) => {
+  const handleUpdateMaster = async (req: Request, res: Response) => {
     try {
       const updated = await activeTradingDataProvider.updateMaster(req.params.id, req.body);
       if (!updated) return res.status(404).json({ error: 'Master not found' });
-      const passwordHash = await provisionHierarchyUser({
-        entityId: updated.id,
-        tenantId: updated.tenant_id,
-        name: updated.name,
-        email: updated.email,
-        role: 'MASTER',
-        password: req.body.password || req.body.newPassword,
-        phone: updated.phone,
-        isUpdate: true
-      });
-      tradingPlatformClient.clearCache();
       const commShare = (updated as any).commissionShare ?? (updated as any).commission_share ?? req.body.commissionShare ?? req.body.commission_share;
       const s2sPayload = {
         ...updated,
@@ -3101,40 +3249,55 @@ async function startServer() {
         commission_share: commShare !== undefined ? Number(commShare) : undefined,
         status: updated.status || 'ACTIVE'
       };
-      await notifyHierarchyChange('master', 'updated', s2sPayload, passwordHash);
+      clearDashboardCache('metrics:');
+      void provisionHierarchyUser({
+        entityId: updated.id,
+        tenantId: updated.tenant_id,
+        name: updated.name,
+        email: updated.email,
+        role: 'MASTER',
+        password: req.body.password || req.body.newPassword,
+        phone: updated.phone,
+        isUpdate: true
+      })
+        .then((passwordHash) => notifyHierarchyChange('master', 'updated', s2sPayload, passwordHash, { background: true, timeoutMs: 3500, retries: 0 }))
+        .catch((err) => console.warn('[PUT /api/admin/masters/:id] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.put(['/api/admin/masters/:id', '/api/masters/:id'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), handleUpdateMaster);
+  app.patch(['/api/admin/masters/:id', '/api/masters/:id'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), handleUpdateMaster);
 
-  app.patch(['/api/admin/masters/:id/status', '/api/masters/:id/status'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), async (req, res) => {
+  const handleUpdateMasterStatus = async (req: Request, res: Response) => {
     try {
       const { status } = req.body;
       const updated = await activeTradingDataProvider.updateMasterStatus(req.params.id, status);
       if (!updated) return res.status(404).json({ error: 'Master not found' });
-      await notifyHierarchyChange('master', 'status_updated', updated);
+      clearDashboardCache('metrics:');
+      void notifyHierarchyChange('master', 'STATUS_CHANGE', updated, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[PATCH /api/admin/masters/:id/status] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.patch(['/api/admin/masters/:id/status', '/api/masters/:id/status'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), handleUpdateMasterStatus);
+  app.put(['/api/admin/masters/:id/status', '/api/masters/:id/status'], authenticate, requirePermission('masters.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), requireHierarchyEntity('master'), handleUpdateMasterStatus);
 
   app.delete(['/api/admin/masters/:id', '/api/masters/:id'], authenticate, requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER']), requireHierarchyEntity('master'), async (req, res) => {
     try {
       const { id } = req.params;
       const { reassignToMasterId } = req.body || {};
       const user = req.user!;
-      const existing = (await activeTradingDataProvider.getMasters()).find(m => m.id === id);
+      const existingRes = await query<{ id: string; name: string; email: string; tenant_id: string }>(
+        'SELECT id, name, email, tenant_id FROM masters WHERE id = $1 LIMIT 1',
+        [id]
+      ).catch(() => ({ rows: [] }));
+      const existing = existingRes.rows[0];
       if (!existing) return res.status(404).json({ error: 'Master not found' });
 
-      // Invalidate all active sessions for this master's user account
-      const userRecord = await query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id]);
-      if (userRecord.rows.length > 0) {
-        await invalidateAllUserSessions(userRecord.rows[0].id, user.name);
-      }
-
-      // Execute downline reassignment & master removal in provider
       const delResult = typeof (activeTradingDataProvider as any).deleteMaster === 'function'
         ? await (activeTradingDataProvider as any).deleteMaster(id, reassignToMasterId)
         : { success: true, reassignedBrokersCount: 0 };
@@ -3143,17 +3306,22 @@ async function startServer() {
         return res.status(500).json({ error: delResult.error || 'Failed to delete master' });
       }
 
-      // Notify S2S with action: 'DELETE'
-      await notifyHierarchyChange('master', 'DELETE', { ...existing, status: 'DELETED' });
+      clearDashboardCache('metrics:');
+      void query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id])
+        .then((userRecord) => userRecord.rows[0]?.id ? invalidateAllUserSessions(userRecord.rows[0].id, user.name) : undefined)
+        .catch(() => {});
 
-      await writeSecurityAuditLog({
+      void notifyHierarchyChange('master', 'DELETE', { ...existing, status: 'DELETED' }, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[DELETE /api/admin/masters/:id] Background S2S sync warning:', err?.message || err));
+
+      void writeSecurityAuditLog({
         tenantId: existing.tenant_id,
         userName: user.name,
         action: 'MASTER_DELETED',
         module: 'HIERARCHY',
         details: `Deleted master ${existing.name} (${id}). Reassigned ${delResult.reassignedBrokersCount || 0} brokers to ${delResult.targetMasterId || 'central master'}.`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
 
       res.json({
         success: true,
@@ -3200,7 +3368,7 @@ async function startServer() {
         password: req.body.password,
         phone: broker.phone || req.body.phone
       });
-      await notifyHierarchyChange('broker', 'UPSERT', {
+      void notifyHierarchyChange('broker', 'UPSERT', {
         ...broker,
         masterId: (broker as any).masterId || broker.master_id || null,
         brokerId: broker.id,
@@ -3208,15 +3376,16 @@ async function startServer() {
         role: 'BROKER',
         status: broker.status || 'ACTIVE',
         referralCode: broker.referralCode || broker.code || null
-      }, passwordHash);
-      await writeSecurityAuditLog({
+      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[POST /api/admin/brokers] Background S2S sync warning:', err?.message || err));
+      void writeSecurityAuditLog({
         tenantId: broker.tenant_id,
         userName: user.name,
         action: 'BROKER_CREATED',
         module: 'HIERARCHY',
         details: `Created broker account ${broker.name} (${broker.id}) under Master ${broker.master_id}`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
       res.status(201).json(broker);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -3279,9 +3448,22 @@ async function startServer() {
         [safeMasterId, safeMasterName, id]
       ).catch(() => {});
 
-      clearDashboardCache();
-      (activeTradingDataProvider as any).clearCache?.();
-      tradingPlatformClient.clearCache();
+      clearDashboardCache('metrics:');
+      (activeTradingDataProvider as any).cascadeMasterReassignInCache?.(id, safeMasterId, safeMasterName);
+      for (const entry of responseWindowCache.values()) {
+        const list = Array.isArray(entry.payload) ? entry.payload : (Array.isArray(entry.payload?.clients) ? entry.payload.clients : null);
+        if (list) {
+          for (const item of list) {
+            if (item.broker_id === id || item.brokerId === id) {
+              item.master_id = safeMasterId;
+              item.masterId = safeMasterId;
+              item.master_name = safeMasterName;
+              item.masterName = safeMasterName;
+              item.master = safeMasterName;
+            }
+          }
+        }
+      }
 
       const s2sPayload = {
         ...updated,
@@ -3319,7 +3501,7 @@ async function startServer() {
     }
   });
 
-  app.put(['/api/admin/brokers/:id', '/api/brokers/:id'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), async (req, res) => {
+  const handleUpdateBroker = async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
       const targetMasterId = req.body.masterId || req.body.master_id;
@@ -3335,38 +3517,23 @@ async function startServer() {
           req.body.master_id = targetMasterId;
           req.body.master_name = newMasterName;
 
-          // Cascade to child sub-brokers and clients if master changed
-          await query(
-            `UPDATE sub_brokers
-             SET master_id = $1, updated_at = CURRENT_TIMESTAMP
-             WHERE broker_id = $2`,
-            [targetMasterId, id]
-          ).catch(() => {});
-
-          await query(
-            `UPDATE clients
-             SET master_id = $1, master_name = $2, updated_at = CURRENT_TIMESTAMP
-             WHERE broker_id = $3`,
-            [targetMasterId, newMasterName, id]
-          ).catch(() => {});
+          await Promise.allSettled([
+            query(
+              `UPDATE sub_brokers SET master_id = $1, master_name = $2, updated_at = CURRENT_TIMESTAMP WHERE broker_id = $3`,
+              [targetMasterId, newMasterName, id]
+            ),
+            query(
+              `UPDATE clients SET master_id = $1, master_name = $2, updated_at = CURRENT_TIMESTAMP WHERE broker_id = $3`,
+              [targetMasterId, newMasterName, id]
+            )
+          ]);
         }
       }
 
       const updated = await activeTradingDataProvider.updateBroker(id, req.body);
       if (!updated) return res.status(404).json({ error: 'Broker not found' });
-      const passwordHash = await provisionHierarchyUser({
-        entityId: updated.id,
-        tenantId: updated.tenant_id,
-        name: updated.name,
-        email: updated.email,
-        role: 'BROKER',
-        password: req.body.password || req.body.newPassword,
-        phone: updated.phone,
-        isUpdate: true
-      });
 
-      tradingPlatformClient.clearCache();
-
+      clearDashboardCache('metrics:');
       const commShare = (updated as any).commissionShare ?? (updated as any).commission_share ?? req.body.commissionShare ?? req.body.commission_share;
       const s2sPayload = {
         ...updated,
@@ -3380,40 +3547,54 @@ async function startServer() {
         status: updated.status || 'ACTIVE'
       };
 
-      await notifyHierarchyChange('broker', targetMasterId ? 'UPSERT' : 'updated', s2sPayload, passwordHash);
+      void provisionHierarchyUser({
+        entityId: updated.id,
+        tenantId: updated.tenant_id,
+        name: updated.name,
+        email: updated.email,
+        role: 'BROKER',
+        password: req.body.password || req.body.newPassword,
+        phone: updated.phone,
+        isUpdate: true
+      })
+        .then((passwordHash) => notifyHierarchyChange('broker', targetMasterId ? 'UPSERT' : 'updated', s2sPayload, passwordHash, { background: true, timeoutMs: 3500, retries: 0 }))
+        .catch((err) => console.warn('[PUT /api/admin/brokers/:id] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.put(['/api/admin/brokers/:id', '/api/brokers/:id'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), handleUpdateBroker);
+  app.patch(['/api/admin/brokers/:id', '/api/brokers/:id'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), handleUpdateBroker);
 
-  app.patch(['/api/admin/brokers/:id/status', '/api/brokers/:id/status'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), async (req, res) => {
+  const handleUpdateBrokerStatus = async (req: Request, res: Response) => {
     try {
       const { status } = req.body;
       const updated = await activeTradingDataProvider.updateBrokerStatus(req.params.id, status);
       if (!updated) return res.status(404).json({ error: 'Broker not found' });
-      await notifyHierarchyChange('broker', 'status_updated', updated);
+      clearDashboardCache('metrics:');
+      void notifyHierarchyChange('broker', 'STATUS_CHANGE', updated, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[PATCH /api/admin/brokers/:id/status] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.patch(['/api/admin/brokers/:id/status', '/api/brokers/:id/status'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), handleUpdateBrokerStatus);
+  app.put(['/api/admin/brokers/:id/status', '/api/brokers/:id/status'], authenticate, requirePermission('brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), handleUpdateBrokerStatus);
 
   app.delete(['/api/admin/brokers/:id', '/api/brokers/:id'], authenticate, requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), requireHierarchyEntity('broker'), async (req, res) => {
     try {
       const { id } = req.params;
       const { reassignToBrokerId } = req.body || {};
       const user = req.user!;
-      const existing = (await activeTradingDataProvider.getBrokers()).find(b => b.id === id);
+      const existingRes = await query<{ id: string; name: string; email: string; tenant_id: string }>(
+        'SELECT id, name, email, tenant_id FROM brokers WHERE id = $1 LIMIT 1',
+        [id]
+      ).catch(() => ({ rows: [] }));
+      const existing = existingRes.rows[0];
       if (!existing) return res.status(404).json({ error: 'Broker not found' });
 
-      // Invalidate all active sessions for this broker's user account
-      const userRecord = await query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id]);
-      if (userRecord.rows.length > 0) {
-        await invalidateAllUserSessions(userRecord.rows[0].id, user.name);
-      }
-
-      // Execute downline reassignment & broker removal in provider
       const delResult = typeof (activeTradingDataProvider as any).deleteBroker === 'function'
         ? await (activeTradingDataProvider as any).deleteBroker(id, reassignToBrokerId)
         : { success: true, reassignedSubBrokersCount: 0 };
@@ -3422,17 +3603,22 @@ async function startServer() {
         return res.status(500).json({ error: delResult.error || 'Failed to delete broker' });
       }
 
-      // Notify S2S with action: 'DELETE'
-      await notifyHierarchyChange('broker', 'DELETE', { ...existing, status: 'DELETED' });
+      clearDashboardCache('metrics:');
+      void query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id])
+        .then((userRecord) => userRecord.rows[0]?.id ? invalidateAllUserSessions(userRecord.rows[0].id, user.name) : undefined)
+        .catch(() => {});
 
-      await writeSecurityAuditLog({
+      void notifyHierarchyChange('broker', 'DELETE', { ...existing, status: 'DELETED' }, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[DELETE /api/admin/brokers/:id] Background S2S sync warning:', err?.message || err));
+
+      void writeSecurityAuditLog({
         tenantId: existing.tenant_id,
         userName: user.name,
         action: 'BROKER_DELETED',
         module: 'HIERARCHY',
         details: `Deleted broker ${existing.name} (${id}). Reassigned ${delResult.reassignedSubBrokersCount || 0} sub-brokers to ${delResult.targetBrokerId || 'house broker'}.`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
 
       res.json({
         success: true,
@@ -3478,7 +3664,7 @@ async function startServer() {
         password: req.body.password,
         phone: subBroker.phone || req.body.phone
       });
-      await notifyHierarchyChange('sub_broker', 'UPSERT', {
+      void notifyHierarchyChange('sub_broker', 'UPSERT', {
         ...subBroker,
         masterId: (subBroker as any).master_id || (subBroker as any).masterId || null,
         brokerId: (subBroker as any).brokerId || subBroker.broker_id || null,
@@ -3486,15 +3672,16 @@ async function startServer() {
         role: 'SUB_BROKER',
         status: subBroker.status || 'ACTIVE',
         referralCode: subBroker.referralCode || subBroker.code || null
-      }, passwordHash);
-      await writeSecurityAuditLog({
+      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[POST /api/admin/sub-brokers] Background S2S sync warning:', err?.message || err));
+      void writeSecurityAuditLog({
         tenantId: subBroker.tenant_id,
         userName: user.name,
         action: 'SUB_BROKER_CREATED',
         module: 'HIERARCHY',
         details: `Created sub-broker ${subBroker.name} (${subBroker.id})`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
       res.status(201).json(subBroker);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -3556,9 +3743,27 @@ async function startServer() {
         [newBroker.id, newBroker.name || null, resolvedMasterId, resolvedMasterName, id]
       ).catch(() => {});
 
-      clearDashboardCache();
-      (activeTradingDataProvider as any).clearCache?.();
-      tradingPlatformClient.clearCache();
+      clearDashboardCache('metrics:');
+      (activeTradingDataProvider as any).cascadeBrokerReassignInCache?.(id, newBroker.id, newBroker.name || null, resolvedMasterId, resolvedMasterName);
+      for (const entry of responseWindowCache.values()) {
+        const list = Array.isArray(entry.payload) ? entry.payload : (Array.isArray(entry.payload?.clients) ? entry.payload.clients : null);
+        if (list) {
+          for (const item of list) {
+            if (item.sub_broker_id === id || item.subBrokerId === id) {
+              item.broker_id = newBroker.id;
+              item.brokerId = newBroker.id;
+              item.broker_name = newBroker.name || null;
+              item.brokerName = newBroker.name || null;
+              item.broker = newBroker.name || null;
+              item.master_id = resolvedMasterId;
+              item.masterId = resolvedMasterId;
+              item.master_name = resolvedMasterName;
+              item.masterName = resolvedMasterName;
+              item.master = resolvedMasterName;
+            }
+          }
+        }
+      }
 
       const s2sPayload = {
         ...updated,
@@ -3600,7 +3805,7 @@ async function startServer() {
     }
   });
 
-  app.put(['/api/admin/sub-brokers/:id', '/api/sub-brokers/:id'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), async (req, res) => {
+  const handleUpdateSubBroker = async (req: Request, res: Response) => {
     try {
       const { id } = req.params;
       const targetBrokerId = req.body.brokerId || req.body.broker_id;
@@ -3621,7 +3826,6 @@ async function startServer() {
           req.body.broker_name = newBrokerName;
           req.body.master_id = parentMasterId;
 
-          // Cascade to child clients if broker changed
           await query(
             `UPDATE clients
              SET broker_id = $1, broker_name = $2, master_id = $3, master_name = $4, updated_at = CURRENT_TIMESTAMP
@@ -3633,19 +3837,8 @@ async function startServer() {
 
       const updated = await activeTradingDataProvider.updateSubBroker(id, req.body);
       if (!updated) return res.status(404).json({ error: 'Sub-Broker not found' });
-      const passwordHash = await provisionHierarchyUser({
-        entityId: updated.id,
-        tenantId: updated.tenant_id,
-        name: updated.name,
-        email: updated.email,
-        role: 'SUB_BROKER',
-        password: req.body.password || req.body.newPassword,
-        phone: updated.phone,
-        isUpdate: true
-      });
 
-      tradingPlatformClient.clearCache();
-
+      clearDashboardCache('metrics:');
       const commShare = (updated as any).commissionShare ?? (updated as any).commission_share ?? req.body.commissionShare ?? req.body.commission_share;
       const s2sPayload = {
         ...updated,
@@ -3661,40 +3854,54 @@ async function startServer() {
         status: updated.status || 'ACTIVE'
       };
 
-      await notifyHierarchyChange('sub_broker', targetBrokerId ? 'UPSERT' : 'updated', s2sPayload, passwordHash);
+      void provisionHierarchyUser({
+        entityId: updated.id,
+        tenantId: updated.tenant_id,
+        name: updated.name,
+        email: updated.email,
+        role: 'SUB_BROKER',
+        password: req.body.password || req.body.newPassword,
+        phone: updated.phone,
+        isUpdate: true
+      })
+        .then((passwordHash) => notifyHierarchyChange('sub_broker', targetBrokerId ? 'UPSERT' : 'updated', s2sPayload, passwordHash, { background: true, timeoutMs: 3500, retries: 0 }))
+        .catch((err) => console.warn('[PUT /api/admin/sub-brokers/:id] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.put(['/api/admin/sub-brokers/:id', '/api/sub-brokers/:id'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), handleUpdateSubBroker);
+  app.patch(['/api/admin/sub-brokers/:id', '/api/sub-brokers/:id'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), handleUpdateSubBroker);
 
-  app.patch(['/api/admin/sub-brokers/:id/status', '/api/sub-brokers/:id/status'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), async (req, res) => {
+  const handleUpdateSubBrokerStatus = async (req: Request, res: Response) => {
     try {
       const { status } = req.body;
       const updated = await activeTradingDataProvider.updateSubBrokerStatus(req.params.id, status);
       if (!updated) return res.status(404).json({ error: 'Sub-Broker not found' });
-      await notifyHierarchyChange('sub_broker', 'status_updated', updated);
+      clearDashboardCache('metrics:');
+      void notifyHierarchyChange('sub_broker', 'STATUS_CHANGE', updated, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[PATCH /api/admin/sub-brokers/:id/status] Background S2S sync warning:', err?.message || err));
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.patch(['/api/admin/sub-brokers/:id/status', '/api/sub-brokers/:id/status'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), handleUpdateSubBrokerStatus);
+  app.put(['/api/admin/sub-brokers/:id/status', '/api/sub-brokers/:id/status'], authenticate, requirePermission('sub_brokers.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), handleUpdateSubBrokerStatus);
 
   app.delete(['/api/admin/sub-brokers/:id', '/api/sub-brokers/:id'], authenticate, requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('sub_broker'), async (req, res) => {
     try {
       const { id } = req.params;
       const { reassignToSubBrokerId } = req.body || {};
       const user = req.user!;
-      const existing = (await activeTradingDataProvider.getSubBrokers()).find(s => s.id === id);
+      const existingRes = await query<{ id: string; name: string; email: string; tenant_id: string }>(
+        'SELECT id, name, email, tenant_id FROM sub_brokers WHERE id = $1 LIMIT 1',
+        [id]
+      ).catch(() => ({ rows: [] }));
+      const existing = existingRes.rows[0];
       if (!existing) return res.status(404).json({ error: 'Sub-Broker not found' });
 
-      // Invalidate all active sessions for this sub-broker's user account
-      const userRecord = await query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id]);
-      if (userRecord.rows.length > 0) {
-        await invalidateAllUserSessions(userRecord.rows[0].id, user.name);
-      }
-
-      // Execute downline reassignment & sub-broker removal in provider
       const delResult = typeof (activeTradingDataProvider as any).deleteSubBroker === 'function'
         ? await (activeTradingDataProvider as any).deleteSubBroker(id, reassignToSubBrokerId)
         : { success: true, reassignedClientsCount: 0 };
@@ -3703,17 +3910,22 @@ async function startServer() {
         return res.status(500).json({ error: delResult.error || 'Failed to delete sub-broker' });
       }
 
-      // Notify S2S with action: 'DELETE'
-      await notifyHierarchyChange('sub_broker', 'DELETE', { ...existing, status: 'DELETED' });
+      clearDashboardCache('metrics:');
+      void query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 LIMIT 1', [id])
+        .then((userRecord) => userRecord.rows[0]?.id ? invalidateAllUserSessions(userRecord.rows[0].id, user.name) : undefined)
+        .catch(() => {});
 
-      await writeSecurityAuditLog({
+      void notifyHierarchyChange('sub_broker', 'DELETE', { ...existing, status: 'DELETED' }, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[DELETE /api/admin/sub-brokers/:id] Background S2S sync warning:', err?.message || err));
+
+      void writeSecurityAuditLog({
         tenantId: existing.tenant_id,
         userName: user.name,
         action: 'SUB_BROKER_DELETED',
         module: 'HIERARCHY',
         details: `Deleted sub-broker ${existing.name} (${id}). Reassigned ${delResult.reassignedClientsCount || 0} clients to ${delResult.targetSubBrokerId || 'house sub-broker'}.`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
 
       res.json({
         success: true,
@@ -3729,10 +3941,86 @@ async function startServer() {
   app.get(['/api/admin/clients', '/api/admin/hierarchy/clients', '/api/clients'], authenticate, requirePermission('clients.view'), async (req, res) => {
     try {
       const tenantScope = resolveStrictTenantScope(req);
-      const subBrokerId = req.query.subBrokerId as string;
+      const isExport = req.query.export === 'true' || req.query.export === '1';
+      const page = Math.max(1, parseInt(String(req.query.page || '1'), 10) || 1);
+      const limit = isExport
+        ? Math.min(10000, Math.max(1, parseInt(String(req.query.limit || '5000'), 10) || 5000))
+        : Math.min(200, Math.max(1, parseInt(String(req.query.limit || '50'), 10) || 50));
+      const search = typeof req.query.search === 'string' ? req.query.search.trim() : (typeof req.query.q === 'string' ? req.query.q.trim() : '');
+      const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+      const kycStatusFilter = typeof req.query.kycStatus === 'string' ? req.query.kycStatus.trim() : undefined;
+
+      let subBrokerId = typeof req.query.subBrokerId === 'string' ? req.query.subBrokerId.trim() : undefined;
+      let brokerId = typeof req.query.brokerId === 'string' ? req.query.brokerId.trim() : undefined;
+      let masterId = typeof req.query.masterId === 'string' ? req.query.masterId.trim() : undefined;
+
+      const userRoleUpper = String(req.user?.role || '').toUpperCase();
+      if (['MASTER', 'BROKER', 'SUB_BROKER', 'CLIENT'].includes(userRoleUpper)) {
+        const hFilter = await getHierarchyFilter(req.user!, tenantScope);
+        if (hFilter.role === 'MASTER' && hFilter.masterId) masterId = hFilter.masterId;
+        else if (hFilter.role === 'BROKER' && hFilter.brokerId) brokerId = hFilter.brokerId;
+        else if (hFilter.role === 'SUB_BROKER' && hFilter.subBrokerId) subBrokerId = hFilter.subBrokerId;
+        else if (hFilter.role === 'CLIENT' && hFilter.clientId) {
+          const single = await activeTradingDataProvider.getClientsPaginated?.(tenantScope, undefined, { search: hFilter.clientId, page: 1, limit: 10 });
+          const filteredSingle = await filterClientsForUser(single?.clients || [], req.user!);
+          res.setHeader('X-Total-Count', String(filteredSingle.length));
+          res.setHeader('X-Page', '1');
+          res.setHeader('X-Limit', '10');
+          res.setHeader('X-Total-Pages', '1');
+          if (req.query.paginated === 'true' || req.query.paginated === '1' || req.query.includeMeta === '1') {
+            return res.json({ clients: filteredSingle, items: filteredSingle, total: filteredSingle.length, page: 1, limit: 10, totalPages: 1 });
+          }
+          return res.json(filteredSingle);
+        }
+      }
+
+      if (typeof activeTradingDataProvider.getClientsPaginated === 'function') {
+        const result = await activeTradingDataProvider.getClientsPaginated(tenantScope, subBrokerId, {
+          page,
+          limit,
+          search: search || undefined,
+          status: statusFilter,
+          kycStatus: kycStatusFilter,
+          masterId,
+          brokerId,
+          subBrokerId,
+          export: isExport
+        });
+        res.setHeader('X-Total-Count', String(result.total));
+        res.setHeader('X-Page', String(result.page));
+        res.setHeader('X-Limit', String(result.limit));
+        res.setHeader('X-Total-Pages', String(result.totalPages));
+        if (req.query.paginated === 'true' || req.query.paginated === '1' || req.query.includeMeta === '1') {
+          return res.json({
+            clients: result.clients,
+            items: result.clients,
+            total: result.total,
+            page: result.page,
+            limit: result.limit,
+            totalPages: result.totalPages
+          });
+        }
+        return res.json(result.clients);
+      }
+
       const allClients = await activeTradingDataProvider.getClients(tenantScope, subBrokerId);
       const filtered = await filterClientsForUser(allClients, req.user!);
-      res.json(filtered);
+      const slice = filtered.slice((page - 1) * limit, page * limit);
+      res.setHeader('X-Total-Count', String(filtered.length));
+      res.setHeader('X-Page', String(page));
+      res.setHeader('X-Limit', String(limit));
+      res.setHeader('X-Total-Pages', String(Math.max(1, Math.ceil(filtered.length / limit))));
+      if (req.query.paginated === 'true' || req.query.paginated === '1' || req.query.includeMeta === '1') {
+        return res.json({
+          clients: slice,
+          items: slice,
+          total: filtered.length,
+          page,
+          limit,
+          totalPages: Math.max(1, Math.ceil(filtered.length / limit))
+        });
+      }
+      res.json(slice);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
@@ -3915,12 +4203,12 @@ async function startServer() {
         [masterId, masterName, brokerId, brokerName, subBrokerId, subBrokerName, client.id, (client.email || data.email || '').trim().toLowerCase()]
       ).catch(() => {});
 
-      // Clear all caches
-      clearDashboardCache();
-      tradingPlatformClient.clearCache();
+      // Update caches in-place cleanly without wiping cached directory pages
+      patchResponseCacheEntity(client);
+      clearDashboardCache('metrics:');
 
       const initialBalance = Number(data.initialBalance ?? data.initial_balance ?? data.wallet_balance ?? data.balance ?? 0);
-      await notifyHierarchyChange('client', 'UPSERT', {
+      void notifyHierarchyChange('client', 'UPSERT', {
         ...client,
         name: client.name,
         email: (client.email || data.email || '').trim().toLowerCase(),
@@ -3934,15 +4222,16 @@ async function startServer() {
         brokerName,
         subBrokerId,
         subBrokerName
-      }, passwordHash);
-      await writeSecurityAuditLog({
+      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[POST /api/admin/clients] Background S2S sync warning:', err?.message || err));
+      void writeSecurityAuditLog({
         tenantId: client.tenant_id,
         userName: user.name,
         action: 'CLIENT_CREATED',
         module: 'HIERARCHY',
         details: `Created client ${client.name} (${client.id})`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
       res.status(201).json(client);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
@@ -3963,8 +4252,17 @@ async function startServer() {
       ).catch(() => ({ rows: [] }));
       let client: any = cLookup.rows[0] || null;
       if (!client) {
-        const fallbackClients = await activeTradingDataProvider.getClients().catch(() => []);
-        client = fallbackClients.find(c => c.id === id || c.client_code === id) || null;
+        const uLookup = await query<any>(
+          `SELECT id, tenant_id, name, email, phone, status, client_code, hierarchy_id,
+                  master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name
+           FROM users
+           WHERE id = $1 OR hierarchy_id = $1 OR client_code = $1
+           LIMIT 1`,
+          [id]
+        ).catch(() => ({ rows: [] }));
+        if (uLookup.rows[0]) {
+          client = { ...uLookup.rows[0], id: uLookup.rows[0].hierarchy_id || uLookup.rows[0].id };
+        }
       }
       if (!client) {
         return res.status(404).json({ error: 'Client not found' });
@@ -4059,9 +4357,27 @@ async function startServer() {
         [resolvedMasterId ?? null, masterName ?? null, resolvedBrokerId ?? null, brokerName ?? null, resolvedSubBrokerId ?? null, subBrokerName ?? null, id, (client.email || '').trim().toLowerCase()]
       ).catch(() => {});
 
-      clearDashboardCache();
-      (activeTradingDataProvider as any).clearCache?.();
-      tradingPlatformClient.clearCache();
+      const hierarchyPatch = {
+        id: client.id,
+        client_code: client.client_code,
+        master_id: resolvedMasterId ?? null,
+        masterId: resolvedMasterId ?? null,
+        master_name: masterName ?? 'Unassigned',
+        masterName: masterName ?? 'Unassigned',
+        master: masterName ?? 'Unassigned',
+        broker_id: resolvedBrokerId ?? null,
+        brokerId: resolvedBrokerId ?? null,
+        broker_name: brokerName ?? 'Unassigned',
+        brokerName: brokerName ?? 'Unassigned',
+        broker: brokerName ?? 'Unassigned',
+        sub_broker_id: resolvedSubBrokerId ?? null,
+        subBrokerId: resolvedSubBrokerId ?? null,
+        sub_broker_name: subBrokerName ?? 'Unassigned',
+        subBrokerName: subBrokerName ?? 'Unassigned'
+      };
+      clearDashboardCache('metrics:');
+      (activeTradingDataProvider as any).upsertClientInCache?.(updated || hierarchyPatch);
+      patchResponseCacheEntity(updated || hierarchyPatch);
 
       const s2sPayload = {
         ...(updated || client),
@@ -4103,12 +4419,11 @@ async function startServer() {
     }
   });
 
-  app.put(['/api/admin/clients/:id', '/api/clients/:id'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), async (req, res) => {
+  const handleUpdateClient = async (req: Request, res: Response) => {
     try {
       const updated = await activeTradingDataProvider.updateClient(req.params.id, req.body);
       if (!updated) return res.status(404).json({ error: 'Client not found' });
 
-      // Persist hierarchy fields into PostgreSQL clients and users
       const masterId = req.body.masterId || req.body.master_id || (updated as any).master_id || (updated as any).masterId;
       const masterName = req.body.masterName || req.body.master_name || (updated as any).master_name || (updated as any).masterName;
       const brokerId = req.body.brokerId || req.body.broker_id || (updated as any).broker_id || (updated as any).brokerId;
@@ -4144,9 +4459,9 @@ async function startServer() {
         ).catch(() => {});
       }
 
-      clearDashboardCache();
-      (activeTradingDataProvider as any).clearCache?.();
-      tradingPlatformClient.clearCache();
+      clearDashboardCache('metrics:');
+      (activeTradingDataProvider as any).upsertClientInCache?.(updated);
+      patchResponseCacheEntity(updated);
 
       void provisionHierarchyUser({
         entityId: updated.id,
@@ -4178,34 +4493,58 @@ async function startServer() {
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.put(['/api/admin/clients/:id', '/api/clients/:id'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), handleUpdateClient);
+  app.patch(['/api/admin/clients/:id', '/api/clients/:id'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), handleUpdateClient);
 
-  app.patch(['/api/admin/clients/:id/status', '/api/clients/:id/status'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), async (req, res) => {
+  const handleUpdateClientStatus = async (req: Request, res: Response) => {
     try {
-      const { status } = req.body;
-      const updated = await activeTradingDataProvider.updateClientStatus(req.params.id, status);
+      const { status } = req.body || {};
+      const cleanStatus = String(status || 'ACTIVE').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE';
+      const updated = await activeTradingDataProvider.updateClientStatus(req.params.id, cleanStatus);
       if (!updated) return res.status(404).json({ error: 'Client not found' });
-      await notifyHierarchyChange('client', 'status_updated', updated);
+
+      const statusPatch = { id: updated.id, client_code: updated.client_code, status: cleanStatus, account: cleanStatus };
+      clearDashboardCache('metrics:');
+      patchResponseCacheEntity(statusPatch);
+
+      if (cleanStatus === 'SUSPENDED') {
+        void query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 OR id = $1 LIMIT 1', [updated.id])
+          .then((uRec) => uRec.rows[0]?.id ? invalidateAllUserSessions(uRec.rows[0].id, req.user?.name || 'Admin') : undefined)
+          .catch(() => {});
+      }
+
+      void notifyHierarchyChange('client', 'STATUS_CHANGE', updated, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[PUT/PATCH /api/admin/clients/:id/status] Background S2S sync warning:', err?.message || err));
+
+      void writeSecurityAuditLog({
+        tenantId: updated.tenant_id,
+        userName: req.user?.name || 'Admin',
+        action: cleanStatus === 'SUSPENDED' ? 'CLIENT_SUSPENDED' : 'CLIENT_ACTIVATED',
+        module: 'HIERARCHY',
+        details: `Client ${updated.name} (${updated.id}) status updated to ${cleanStatus}`,
+        ipAddress: req.ip
+      }).catch(() => {});
+
       res.json(updated);
     } catch (err: any) {
       res.status(500).json({ error: err.message });
     }
-  });
+  };
+  app.patch(['/api/admin/clients/:id/status', '/api/clients/:id/status'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), handleUpdateClientStatus);
+  app.put(['/api/admin/clients/:id/status', '/api/clients/:id/status'], authenticate, requirePermission('clients.update'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), handleUpdateClientStatus);
 
   app.delete(['/api/admin/clients/:id', '/api/clients/:id'], authenticate, requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), requireHierarchyEntity('client'), async (req, res) => {
     try {
       const { id } = req.params;
       const user = req.user!;
-      const existing = (await activeTradingDataProvider.getClients()).find(c => c.id === id || c.client_code === id);
+      const existingRes = await query<{ id: string; client_code: string; name: string; email: string; tenant_id: string }>(
+        'SELECT id, client_code, name, email, tenant_id FROM clients WHERE id = $1 OR client_code = $1 LIMIT 1',
+        [id]
+      ).catch(() => ({ rows: [] }));
+      const existing = existingRes.rows[0];
       if (!existing) return res.status(404).json({ error: 'Client not found' });
 
-      // Invalidate all active sessions for this client's user account
-      const userRecord = await query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 OR id = $1 LIMIT 1', [id]);
-      if (userRecord.rows.length > 0) {
-        await invalidateAllUserSessions(userRecord.rows[0].id, user.name);
-      }
-
-      // Execute client deletion in provider
       const delResult = typeof (activeTradingDataProvider as any).deleteClient === 'function'
         ? await (activeTradingDataProvider as any).deleteClient(id)
         : { success: true };
@@ -4214,17 +4553,25 @@ async function startServer() {
         return res.status(500).json({ error: delResult.error || 'Failed to delete client' });
       }
 
-      // Notify S2S with action: 'DELETE'
-      await notifyHierarchyChange('client', 'DELETE', { ...existing, status: 'DELETED' });
+      clearDashboardCache('metrics:');
+      removeResponseCacheEntity(id);
+      if (existing.id && existing.id !== id) removeResponseCacheEntity(existing.id);
 
-      await writeSecurityAuditLog({
+      void query<{ id: string }>('SELECT id FROM users WHERE hierarchy_id = $1 OR id = $1 LIMIT 1', [existing.id])
+        .then((userRecord) => userRecord.rows[0]?.id ? invalidateAllUserSessions(userRecord.rows[0].id, user.name) : undefined)
+        .catch(() => {});
+
+      void notifyHierarchyChange('client', 'DELETE', { ...existing, status: 'DELETED' }, undefined, { background: true, timeoutMs: 3500, retries: 0 })
+        .catch((err) => console.warn('[DELETE /api/admin/clients/:id] Background S2S sync warning:', err?.message || err));
+
+      void writeSecurityAuditLog({
         tenantId: existing.tenant_id,
         userName: user.name,
         action: 'CLIENT_DELETED',
         module: 'HIERARCHY',
-        details: `Deleted client ${existing.name} (${id})`,
+        details: `Deleted client ${existing.name} (${existing.id})`,
         ipAddress: req.ip
-      });
+      }).catch(() => {});
 
       res.json({
         success: true,

@@ -50,8 +50,30 @@ import { adminEventBus } from '../services/EventHandler.ts';
 
 export type EntityStatus = 'ACTIVE' | 'SUSPENDED' | 'INACTIVE';
 
+export interface ClientQueryOptions {
+  page?: number;
+  limit?: number;
+  search?: string;
+  status?: string;
+  kycStatus?: string;
+  masterId?: string;
+  brokerId?: string;
+  subBrokerId?: string;
+  export?: boolean;
+}
+
+export interface PaginatedClientsResult {
+  clients: Client[];
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+}
+
 export interface ITradingDataProvider {
   getDashboardKPIs(tenantId?: string): Promise<DashboardKPIs>;
+  getDashboardMetrics?(tenantId?: string): Promise<DashboardKPIs>;
+  getLiveTradingSnapshot?(tenantId?: string): Promise<{ positions: any[]; quotes: Record<string, any> }>;
   getVolumeCommissionChart(tenantId?: string, timeRange?: string): Promise<VolumeCommissionChartPoint[]>;
   getClientGrowthChart(tenantId?: string): Promise<ClientGrowthChartPoint[]>;
   getDailyPLTrend(tenantId?: string, month?: string): Promise<{ data: DailyPLPoint[]; mtdBadge: string }>;
@@ -68,7 +90,8 @@ export interface ITradingDataProvider {
   getMasters(tenantId?: string): Promise<Master[]>;
   getBrokers(tenantId?: string, masterId?: string): Promise<Broker[]>;
   getSubBrokers(tenantId?: string, brokerId?: string): Promise<SubBroker[]>;
-  getClients(tenantId?: string, subBrokerId?: string): Promise<Client[]>;
+  getClients(tenantId?: string, subBrokerId?: string, options?: ClientQueryOptions): Promise<Client[]>;
+  getClientsPaginated?(tenantId?: string, subBrokerId?: string, options?: ClientQueryOptions): Promise<PaginatedClientsResult>;
   getHierarchyClients?(filters?: {
     role?: string;
     userId?: string;

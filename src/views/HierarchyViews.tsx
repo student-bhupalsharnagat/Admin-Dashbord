@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Search,
   Download,
@@ -50,6 +50,9 @@ export interface HierarchyViewsProps {
   onNotify?: (message: string, type?: 'info' | 'success' | 'warning') => void;
   onOpenTradingPlatform?: (clientData?: any) => void;
   onRefresh?: () => Promise<void> | void;
+  totalClientsCount?: number;
+  onEntityUpdated?: (entityType: string, updated: any) => void;
+  onEntityDeleted?: (entityType: string, id: string) => void;
   selectedClient?: any;
   onClearSelectedClient?: () => void;
   currentUser?: any;
@@ -530,6 +533,9 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
   onNotify,
   onOpenTradingPlatform,
   onRefresh,
+  totalClientsCount,
+  onEntityUpdated,
+  onEntityDeleted,
   selectedClient: propSelectedClient,
   onClearSelectedClient,
   currentUser
@@ -614,7 +620,7 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
   }, [propSubBrokers]);
 
   React.useEffect(() => {
-    if (propClients !== undefined) {
+    if (propClients !== undefined && !usingServerPaginationRef.current) {
       setClientsList(propClients.map(normalizeClient));
     }
   }, [propClients]);
@@ -622,14 +628,74 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
   // Search and dropdown filters
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
-  const pageSize = 25;
+  const pageSize = 50;
+  const [serverTotalClients, setServerTotalClients] = useState<number>(() => totalClientsCount ?? (propClients?.length || 0));
+  const usingServerPaginationRef = useRef(false);
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [kycFilter, setKycFilter] = useState('ALL');
   const [accountFilter, setAccountFilter] = useState('ALL');
 
   useEffect(() => {
+    if (totalClientsCount !== undefined && !usingServerPaginationRef.current) {
+      setServerTotalClients(totalClientsCount);
+    }
+  }, [totalClientsCount]);
+
+  useEffect(() => {
     setCurrentPage(1);
   }, [searchQuery, statusFilter, kycFilter, accountFilter, level]);
+
+  // Server-side SQL pagination & search for Clients (eliminates loading 7,300+ clients into memory)
+  useEffect(() => {
+    if (level !== 'clients') return;
+    const hasSearchOrFilter = searchQuery.trim() !== '' || kycFilter !== 'ALL' || accountFilter !== 'ALL';
+    if (currentPage === 1 && !hasSearchOrFilter) {
+      if (usingServerPaginationRef.current) {
+        usingServerPaginationRef.current = false;
+        if (propClients !== undefined) {
+          setClientsList(propClients.map(normalizeClient));
+        }
+        if (totalClientsCount !== undefined) {
+          setServerTotalClients(totalClientsCount);
+        }
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams({
+          page: String(currentPage),
+          limit: String(pageSize),
+          paginated: '1'
+        });
+        if (searchQuery.trim()) params.set('search', searchQuery.trim());
+        if (accountFilter !== 'ALL') params.set('status', accountFilter);
+        if (kycFilter !== 'ALL') params.set('kycStatus', kycFilter);
+
+        const res = await apiFetch(`/api/admin/clients?${params.toString()}`, { signal: controller.signal });
+        if (!res.ok) return;
+        const payload = await res.json();
+        const rawList = Array.isArray(payload) ? payload : (Array.isArray(payload?.clients) ? payload.clients : []);
+        const total = Array.isArray(payload)
+          ? (parseInt(res.headers.get('X-Total-Count') || '0', 10) || rawList.length)
+          : Number(payload?.total ?? rawList.length);
+        usingServerPaginationRef.current = true;
+        setClientsList(rawList.map(normalizeClient));
+        setServerTotalClients(total);
+      } catch (err: any) {
+        if (err?.name !== 'AbortError') {
+          console.warn('[HierarchyViews] Client page fetch warning:', err?.message || err);
+        }
+      }
+    }, searchQuery.trim() ? 250 : 0);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [level, currentPage, searchQuery, kycFilter, accountFilter, propClients, totalClientsCount]);
 
   // Interactive Modals State
   const [selectedEntity, setSelectedEntity] = useState<any | null>(null);
@@ -666,35 +732,42 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
       notify('You do not have permission to modify status.', 'warning');
       return;
     }
-    const current = entity.status || entity.account || 'ACTIVE';
+    const current = (entity.status || entity.account || 'ACTIVE').toUpperCase();
     const nextStatus = current === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+
+    const applyStatusLocally = (targetStatus: string) => {
+      if (level === 'masters') {
+        setMastersList(prev => prev.map(m => m.id === entity.id ? { ...m, status: targetStatus } : m));
+      } else if (level === 'brokers') {
+        setBrokersList(prev => prev.map(b => b.id === entity.id ? { ...b, status: targetStatus } : b));
+      } else if (level === 'sub-brokers') {
+        setSubBrokersList(prev => prev.map(s => s.id === entity.id ? { ...s, status: targetStatus } : s));
+      } else if (level === 'clients') {
+        setClientsList(prev => prev.map(c => c.id === entity.id ? { ...c, account: targetStatus, status: targetStatus } : c));
+      }
+      if (selectedEntity && selectedEntity.id === entity.id) {
+        setSelectedEntity({ ...selectedEntity, status: targetStatus, account: targetStatus });
+      }
+    };
+
+    applyStatusLocally(nextStatus);
     try {
       if (onToggleStatus) {
         await onToggleStatus(level, entity.id, current);
       } else {
-        const res = await fetch(`/api/admin/${level}/${entity.id}/status`, {
+        const res = await apiFetch(`/api/admin/${level}/${encodeURIComponent(entity.id)}/status`, {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ status: nextStatus })
         });
         if (!res.ok) throw new Error('Status update failed');
+        notify(`${entity.name} status updated to ${nextStatus}`, 'success');
       }
-
-      if (level === 'masters') {
-        setMastersList(prev => prev.map(m => m.id === entity.id ? { ...m, status: nextStatus } : m));
-      } else if (level === 'brokers') {
-        setBrokersList(prev => prev.map(b => b.id === entity.id ? { ...b, status: nextStatus } : b));
-      } else if (level === 'sub-brokers') {
-        setSubBrokersList(prev => prev.map(s => s.id === entity.id ? { ...s, status: nextStatus } : s));
-      } else if (level === 'clients') {
-        setClientsList(prev => prev.map(c => c.id === entity.id ? { ...c, account: nextStatus, status: nextStatus } : c));
-      }
-      if (selectedEntity && selectedEntity.id === entity.id) {
-        setSelectedEntity({ ...selectedEntity, status: nextStatus, account: nextStatus });
-      }
-      notify(`${entity.name} status updated to ${nextStatus}`, 'success');
     } catch {
-      notify(`Failed to update status for ${entity.name}`, 'warning');
+      applyStatusLocally(current);
+      if (!onToggleStatus) {
+        notify(`Failed to update status for ${entity.name}`, 'warning');
+      }
     }
   };
 
@@ -854,8 +927,14 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
     });
   }, [clientsList, searchQuery, kycFilter, accountFilter]);
 
-  const totalPages = Math.ceil(filteredClients.length / pageSize) || 1;
+  const effectiveClientsTotal = usingServerPaginationRef.current
+    ? Math.max(serverTotalClients, filteredClients.length)
+    : Math.max(filteredClients.length, (searchQuery.trim() || kycFilter !== 'ALL' || accountFilter !== 'ALL') ? 0 : serverTotalClients);
+  const totalPages = Math.ceil(effectiveClientsTotal / pageSize) || 1;
   const paginatedClients = useMemo(() => {
+    if (usingServerPaginationRef.current || filteredClients.length <= pageSize) {
+      return filteredClients.slice(0, pageSize);
+    }
     return filteredClients.slice((currentPage - 1) * pageSize, currentPage * pageSize);
   }, [filteredClients, currentPage, pageSize]);
 
@@ -1135,37 +1214,46 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
     };
 
     try {
-      const res = await fetch(`/api/admin/${level}/${selectedEntity.id}`, {
+      const res = await apiFetch(`/api/admin/${level}/${encodeURIComponent(selectedEntity.id)}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = res.ok ? await res.json().catch(() => payload) : payload;
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.message || errData.error || `Failed to update ${level} entity`);
+      }
+      const data = await res.json().catch(() => payload);
+      const merged = { ...selectedEntity, ...data, ...payload };
 
       if (level === 'masters') {
         setMastersList(prev =>
-          prev.map(m => (m.id === selectedEntity.id ? { ...m, ...data, ...payload } : m))
+          prev.map(m => (m.id === selectedEntity.id ? merged : m))
         );
+        onEntityUpdated?.('masters', merged);
         notify(`Updated master ${data.name || selectedEntity.name}`, 'success');
       } else if (level === 'brokers') {
         setBrokersList(prev =>
-          prev.map(b => (b.id === selectedEntity.id ? { ...b, ...data, ...payload } : b))
+          prev.map(b => (b.id === selectedEntity.id ? merged : b))
         );
+        onEntityUpdated?.('brokers', merged);
         notify(`Updated broker ${data.name || selectedEntity.name}`, 'success');
       } else if (level === 'sub-brokers') {
         setSubBrokersList(prev =>
-          prev.map(s => (s.id === selectedEntity.id ? { ...s, ...data, ...payload } : s))
+          prev.map(s => (s.id === selectedEntity.id ? merged : s))
         );
+        onEntityUpdated?.('sub-brokers', merged);
         notify(`Updated sub-broker ${data.name || selectedEntity.name}`, 'success');
       } else if (level === 'clients') {
+        const normalizedMerged = normalizeClient(merged);
         setClientsList(prev =>
-          prev.map(c => (c.id === selectedEntity.id ? { ...c, ...data, ...payload } : c))
+          prev.map(c => (c.id === selectedEntity.id ? normalizedMerged : c))
         );
+        onEntityUpdated?.('clients', normalizedMerged);
         notify(`Updated client ${data.name || selectedEntity.name}`, 'success');
       }
-      onRefresh?.();
-    } catch {
-      notify(`Failed to update ${level} entity`, 'warning');
+    } catch (err: any) {
+      notify(err?.message || `Failed to update ${level} entity`, 'warning');
     }
 
     setModalType(null);
@@ -1220,10 +1308,17 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           master: masterName
         } : c)
       );
+      onEntityUpdated?.('brokers', {
+        id: targetEntityId,
+        master_id: reassignTargetId,
+        masterId: reassignTargetId,
+        master_name: masterName,
+        masterName: masterName,
+        parentMaster: masterName
+      });
       setModalType(null);
       setSelectedEntity(null);
       notify(`Broker ${targetEntityName} reassigned to Master ${masterName}`, 'success');
-      if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
     } catch (err: any) {
       setReassignError(err.message || 'Error reassigning broker');
       notify(err.message || 'Error reassigning broker', 'warning');
@@ -1277,10 +1372,19 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           ...(parentMasterName ? { master_name: parentMasterName, masterName: parentMasterName, master: parentMasterName } : {})
         } : c)
       );
+      onEntityUpdated?.('sub-brokers', {
+        id: targetEntityId,
+        broker_id: reassignTargetId,
+        brokerId: reassignTargetId,
+        broker_name: brokerName,
+        brokerName: brokerName,
+        parentBroker: brokerName,
+        ...(parentMasterId ? { master_id: parentMasterId, masterId: parentMasterId } : {}),
+        ...(parentMasterName ? { master_name: parentMasterName, masterName: parentMasterName } : {})
+      });
       setModalType(null);
       setSelectedEntity(null);
       notify(`Sub-Broker ${targetEntityName} reassigned to Broker ${brokerName}`, 'success');
-      if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
     } catch (err: any) {
       setReassignError(err.message || 'Error reassigning sub-broker');
       notify(err.message || 'Error reassigning sub-broker', 'warning');
@@ -1373,12 +1477,13 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
         setSubBrokersList(prev => prev.filter(s => s.id !== selectedEntity.id));
       } else if (level === 'clients') {
         setClientsList(prev => prev.filter(c => c.id !== selectedEntity.id));
+        setServerTotalClients(prev => Math.max(0, prev - 1));
       }
 
+      onEntityDeleted?.(level, selectedEntity.id);
       notify(data.message || `Successfully removed ${selectedEntity.name}`, 'success');
       setModalType(null);
       setSelectedEntity(null);
-      if (onRefresh) await onRefresh();
     } catch (err: any) {
       setDeleteError(err?.message || 'Deletion failed');
     } finally {
@@ -1476,7 +1581,7 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
             {level === 'masters' && `${mastersList.length} total masters registered`}
             {level === 'brokers' && `${brokersList.length} registered brokers`}
             {level === 'sub-brokers' && `${subBrokersList.length} registered sub-brokers`}
-            {level === 'clients' && `${clientsList.length} registered clients`}
+            {level === 'clients' && `${effectiveClientsTotal} registered clients`}
             {level === 'tree' && 'Visual 4-tier delegation tree'}
           </p>
         </div>
@@ -2188,10 +2293,10 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
             </table>
           </div>
 
-          {filteredClients.length > pageSize && (
+          {effectiveClientsTotal > pageSize && (
             <div className="px-4 py-3 border-t border-[#121d33] flex items-center justify-between text-xs text-slate-400 bg-[#060c18]">
               <div>
-                Showing {((currentPage - 1) * pageSize) + 1} to {Math.min(currentPage * pageSize, filteredClients.length)} of {filteredClients.length} clients
+                Showing {((currentPage - 1) * pageSize) + 1} to {Math.min(currentPage * pageSize, effectiveClientsTotal)} of {effectiveClientsTotal} clients
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -3425,10 +3530,15 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           brokers={brokersList}
           subBrokers={subBrokersList}
           currentUser={currentUser}
-          onSuccess={() => {
+          onSuccess={(updatedClient) => {
+            if (updatedClient && selectedEntity) {
+              const targetId = selectedEntity.id;
+              const normalized = normalizeClient({ ...selectedEntity, ...updatedClient });
+              setClientsList(prev => prev.map(c => c.id === targetId ? normalized : c));
+              onEntityUpdated?.('clients', normalized);
+            }
             setModalType(null);
             setSelectedEntity(null);
-            if (onRefresh) void Promise.resolve(onRefresh()).catch(() => {});
           }}
           onNotify={notify}
         />

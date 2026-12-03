@@ -163,9 +163,8 @@ export const OrderModal: React.FC<OrderModalProps> = ({
     >
       <div
         id="order-modal-container"
-        className={`w-full ${
-          isExpanded ? 'max-w-4xl' : 'max-w-xl'
-        } bg-[#080E18] text-white border border-[#1A2638] rounded-2xl shadow-2xl overflow-hidden transition-all duration-200`}
+        className={`w-full ${isExpanded ? 'max-w-4xl' : 'max-w-xl'
+          } bg-[#080E18] text-white border border-[#1A2638] rounded-2xl shadow-2xl overflow-hidden transition-all duration-200`}
         onClick={e => e.stopPropagation()}
       >
         {/* TOP BAR / HEADER */}
@@ -198,11 +197,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 type="button"
                 id="modal-tab-order"
                 onClick={() => setModalTab('ORDER')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                  modalTab === 'ORDER'
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${modalTab === 'ORDER'
                     ? 'bg-amber-500 text-slate-950 font-black shadow-xs'
                     : 'text-slate-400 hover:text-white'
-                }`}
+                  }`}
               >
                 Order
               </button>
@@ -210,11 +208,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 type="button"
                 id="modal-tab-chart"
                 onClick={() => setModalTab('CHART')}
-                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${
-                  modalTab === 'CHART'
+                className={`px-3 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer flex items-center gap-1 ${modalTab === 'CHART'
                     ? 'bg-amber-500 text-slate-950 font-black shadow-xs'
                     : 'text-slate-400 hover:text-white'
-                }`}
+                  }`}
               >
                 <BarChart2 className="w-3.5 h-3.5" />
                 <span>Chart</span>
@@ -279,11 +276,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               <div
                 id="product-card-intraday"
                 onClick={() => setProduct('INTRADAY')}
-                className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                  product === 'INTRADAY'
+                className={`p-3.5 rounded-xl border transition-all cursor-pointer ${product === 'INTRADAY'
                     ? 'border-2 border-amber-500 bg-amber-500/10 shadow-sm shadow-amber-500/10'
                     : 'border-[#1A2638] bg-[#0A1220] hover:border-slate-600'
-                }`}
+                  }`}
               >
                 <div className="text-xs font-bold text-slate-400">Intraday</div>
                 <div className="text-lg sm:text-xl font-mono font-black text-white mt-1">
@@ -295,11 +291,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
               <div
                 id="product-card-holding"
                 onClick={() => setProduct('HOLDING')}
-                className={`p-3.5 rounded-xl border transition-all cursor-pointer ${
-                  product === 'HOLDING'
+                className={`p-3.5 rounded-xl border transition-all cursor-pointer ${product === 'HOLDING'
                     ? 'border-2 border-amber-500 bg-amber-500/10 shadow-sm shadow-amber-500/10'
                     : 'border-[#1A2638] bg-[#0A1220] hover:border-slate-600'
-                }`}
+                  }`}
               >
                 <div className="text-xs font-bold text-slate-400">Holding</div>
                 <div className="text-lg sm:text-xl font-mono font-black text-white mt-1">
@@ -419,11 +414,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 type="button"
                 id="order-type-market-btn"
                 onClick={() => setOrderType('MARKET')}
-                className={`py-2.5 rounded-xl font-bold text-xs tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                  orderType === 'MARKET'
+                className={`py-2.5 rounded-xl font-bold text-xs tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${orderType === 'MARKET'
                     ? 'bg-amber-500 text-slate-950 font-black shadow-md shadow-amber-500/20'
                     : 'bg-[#0A1220] border border-[#1A2638] text-slate-400 hover:text-white'
-                }`}
+                  }`}
               >
                 <Zap className="w-3.5 h-3.5" />
                 <span>Market</span>
@@ -433,11 +427,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                 type="button"
                 id="order-type-limit-btn"
                 onClick={() => setOrderType('LIMIT')}
-                className={`py-2.5 rounded-xl font-bold text-xs tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${
-                  orderType === 'LIMIT'
+                className={`py-2.5 rounded-xl font-bold text-xs tracking-wider flex items-center justify-center gap-1.5 transition-all cursor-pointer ${orderType === 'LIMIT'
                     ? 'bg-amber-500 text-slate-950 font-black shadow-md shadow-amber-500/20'
                     : 'bg-[#0A1220] border border-[#1A2638] text-slate-400 hover:text-white'
-                }`}
+                  }`}
               >
                 <Sliders className="w-3.5 h-3.5" />
                 <span>Limit</span>
@@ -456,14 +449,12 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                   type="button"
                   id="toggle-sl-target"
                   onClick={() => setEnableSLTarget(!enableSLTarget)}
-                  className={`w-10 h-5 rounded-full transition-colors relative cursor-pointer ${
-                    enableSLTarget ? 'bg-amber-500' : 'bg-slate-700'
-                  }`}
+                  className={`w-10 h-5 rounded-full transition-colors relative cursor-pointer ${enableSLTarget ? 'bg-amber-500' : 'bg-slate-700'
+                    }`}
                 >
                   <span
-                    className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${
-                      enableSLTarget ? 'left-5.5' : 'left-0.5'
-                    }`}
+                    className={`w-4 h-4 rounded-full bg-white absolute top-0.5 transition-transform ${enableSLTarget ? 'left-5.5' : 'left-0.5'
+                      }`}
                   />
                 </button>
               </div>
@@ -523,11 +514,10 @@ export const OrderModal: React.FC<OrderModalProps> = ({
                     key={tf}
                     type="button"
                     onClick={() => setTimeframe(tf)}
-                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${
-                      timeframe === tf
+                    className={`px-2.5 py-1 text-xs font-bold rounded-lg transition-colors cursor-pointer ${timeframe === tf
                         ? 'bg-amber-500 text-slate-950 font-black shadow-xs'
                         : 'text-slate-400 hover:text-white'
-                    }`}
+                      }`}
                   >
                     {tf}
                   </button>

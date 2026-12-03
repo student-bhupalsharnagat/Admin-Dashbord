@@ -19,6 +19,7 @@ export interface S2SRequestOptions {
   timeoutMs?: number;
   retries?: number;
   headers?: Record<string, string>;
+  skipCacheClear?: boolean;
 }
 
 export interface S2SResponse<T = any> {
@@ -605,8 +606,10 @@ export class TradingPlatformClient {
       }
     } else {
       this.checkCircuitBreaker();
-      // Clear cache on write operations so data is immediately authoritative
-      this.clearCache();
+      // Preserve read telemetry/client caches on background node syncs to prevent refetch storms
+      if (!options.skipCacheClear) {
+        this.clearCache();
+      }
     }
 
     const execPromise = this.executeRequest<T>(options, cacheKey);
@@ -715,10 +718,17 @@ export class TradingPlatformClient {
             latencyMs
           };
           if (options.method === 'GET') {
-            this.requestCache.set(cacheKey, { data: s2sRes, expiresAt: Date.now() + 2000 });
-            if (this.requestCache.size > 50) {
-              const firstKey = this.requestCache.keys().next().value;
-              if (firstKey) this.requestCache.delete(firstKey);
+            const now = Date.now();
+            this.requestCache.set(cacheKey, { data: s2sRes, expiresAt: now + 2000 });
+            if (this.requestCache.size > 20) {
+              for (const [k, v] of this.requestCache.entries()) {
+                if (v.expiresAt <= now) this.requestCache.delete(k);
+              }
+              while (this.requestCache.size > 20) {
+                const firstKey = this.requestCache.keys().next().value;
+                if (!firstKey) break;
+                this.requestCache.delete(firstKey);
+              }
             }
           }
           return s2sRes;
@@ -1361,6 +1371,10 @@ export class TradingPlatformClient {
     });
   }
 
+  public async getLiveTradingSnapshot(tenantId?: string): Promise<S2SResponse> {
+    return this.getLiveSnapshot(tenantId);
+  }
+
   public async getLiveFunds(tenantId?: string): Promise<S2SResponse> {
     const outboundTenantId = await this.resolveOutboundTenantId(tenantId);
     return this.request({
@@ -1636,7 +1650,8 @@ export class TradingPlatformClient {
         tenantId: outboundTenantId,
         idempotencyKey,
         timeoutMs: syncTimeoutMs,
-        retries: syncRetries
+        retries: syncRetries,
+        skipCacheClear: true
       }).catch(err => {
         console.error(`[TradingPlatformClient] S2S Trading Platform hierarchy sync ERROR for ${data.type} ${normalizedNode.id}:`, err?.message || err);
         return { success: false, statusCode: 503, data: null, correlationId: '', latencyMs: 0, error: err?.message } as S2SResponse;

@@ -173,7 +173,7 @@ export async function getHierarchyFilter(
         const { rows: cRows } = await query<{ id: string; client_code: string; name: string }>(
           `SELECT c.id, c.client_code, c.name FROM clients c
            LEFT JOIN sub_brokers sb ON c.sub_broker_id = sb.id
-           WHERE sb.broker_id = $1`,
+           WHERE sb.broker_id = $1 OR c.broker_id = $1`,
           [result.brokerId]
         );
         for (const c of cRows) {
@@ -292,6 +292,7 @@ export async function filterClientsForUser<T extends { id: string; sub_broker_id
   }
   if (filter.role === 'BROKER') {
     return clients.filter(c =>
+      (c.broker_id && c.broker_id === filter.brokerId) ||
       (c.sub_broker_id && filter.allowedSubBrokerIds!.has(c.sub_broker_id)) ||
       (c.id && filter.allowedClientIds!.has(c.id.toLowerCase())) ||
       (c.client_code && filter.allowedClientCodes!.has(c.client_code.toLowerCase()))

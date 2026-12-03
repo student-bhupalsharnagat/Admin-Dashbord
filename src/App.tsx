@@ -3,7 +3,7 @@
  * Architecture: Central Admin Panel -> Central API -> Multi-Tenant Trading Infrastructure
  */
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { AdminSidebar, NavigationTab } from './components/layout/AdminSidebar';
 import { AdminHeader } from './components/layout/AdminHeader';
 import { DashboardView } from './views/DashboardView';
@@ -123,7 +123,10 @@ export default function App() {
   const [brokers, setBrokers] = useState<Broker[]>([]);
   const [subBrokers, setSubBrokers] = useState<SubBroker[]>([]);
   const [clients, setClients] = useState<Client[]>([]);
+  const [clientsTotal, setClientsTotal] = useState<number>(0);
   const [trades, setTrades] = useState<Trade[]>([]);
+  const hierarchyInFlightRef = useRef<Promise<void> | null>(null);
+  const dashboardInFlightRef = useRef<Promise<void> | null>(null);
   const [kycRecords, setKycRecords] = useState<KYCRecord[]>([]);
   const [quotesMap, setQuotesMap] = useState<Record<string, number>>({});
   const [selectedTradeForDetail, setSelectedTradeForDetail] = useState<any | null>(null);
@@ -286,9 +289,11 @@ export default function App() {
     setTimeout(() => setToast(null), 4000);
   };
 
-  // Fetch Dashboard & System Data
+  // Fetch Dashboard & System Data (single-flight deduplicated)
   const loadDashboardData = useCallback(async (silent?: boolean | unknown) => {
+    if (dashboardInFlightRef.current) return dashboardInFlightRef.current;
     const isSilent = silent === true;
+    const execPromise = (async () => {
     try {
       const url = selectedTenantScope
         ? `/api/admin/metrics?tenantId=${encodeURIComponent(selectedTenantScope)}`
@@ -344,22 +349,32 @@ export default function App() {
         });
       }
     }
+    })().finally(() => {
+      dashboardInFlightRef.current = null;
+    });
+    dashboardInFlightRef.current = execPromise;
+    return execPromise;
   }, [selectedTenantScope]);
 
-  // Fetch Full Hierarchy Entities
+  // Fetch Full Hierarchy Entities (paginated clients + single-flight deduplicated)
   const [isHierarchyLoading, setIsHierarchyLoading] = useState(false);
   const [hierarchyError, setHierarchyError] = useState<string | null>(null);
 
   const loadHierarchyData = useCallback(async (silent = false) => {
+    if (hierarchyInFlightRef.current) return hierarchyInFlightRef.current;
     if (!silent) setIsHierarchyLoading(true);
     if (!silent) setHierarchyError(null);
+    const execPromise = (async () => {
     try {
       const scopeParam = selectedTenantScope ? `?tenantId=${selectedTenantScope}` : '';
+      const clientsUrl = selectedTenantScope
+        ? `/api/admin/clients?page=1&limit=50&paginated=1&tenantId=${encodeURIComponent(selectedTenantScope)}`
+        : '/api/admin/clients?page=1&limit=50&paginated=1';
       const [mRes, bRes, sbRes, cRes, kRes, tRes, tnRes] = await Promise.all([
         apiFetch(`/api/admin/masters${scopeParam}`),
         apiFetch(`/api/admin/brokers${scopeParam}`),
         apiFetch(`/api/admin/sub-brokers${scopeParam}`),
-        apiFetch(`/api/admin/clients${scopeParam}`),
+        apiFetch(clientsUrl),
         apiFetch(`/api/admin/kyc${scopeParam}`),
         apiFetch(`/api/admin/trades${scopeParam}`),
         apiFetch('/api/admin/tenants')
@@ -368,7 +383,18 @@ export default function App() {
       if (mRes.ok) setMasters(await mRes.json());
       if (bRes.ok) setBrokers(await bRes.json());
       if (sbRes.ok) setSubBrokers(await sbRes.json());
-      if (cRes.ok) setClients(await cRes.json());
+      if (cRes.ok) {
+        const cPayload = await cRes.json();
+        const headerTotal = parseInt(cRes.headers.get('X-Total-Count') || '0', 10) || 0;
+        if (Array.isArray(cPayload)) {
+          setClients(cPayload);
+          setClientsTotal(Math.max(headerTotal, cPayload.length));
+        } else {
+          const list = Array.isArray(cPayload?.clients) ? cPayload.clients : [];
+          setClients(list);
+          setClientsTotal(Number(cPayload?.total ?? headerTotal ?? list.length));
+        }
+      }
       if (kRes.ok) setKycRecords(await kRes.json());
       if (tRes.ok) setTrades(await tRes.json());
       if (tnRes.ok) {
@@ -383,6 +409,11 @@ export default function App() {
     } finally {
       if (!silent) setIsHierarchyLoading(false);
     }
+    })().finally(() => {
+      hierarchyInFlightRef.current = null;
+    });
+    hierarchyInFlightRef.current = execPromise;
+    return execPromise;
   }, [selectedTenantScope]);
 
   const [recentTrades, setRecentTrades] = useState<Trade[]>([]);
@@ -724,11 +755,10 @@ export default function App() {
 
     connectWebSocket();
 
-    // 4.5s Background silent metrics & hierarchy sync (safe 4000ms-5000ms interval)
+    // Safe 8s background metrics sync without hammering all 7 hierarchy endpoints
     const fallbackSync = setInterval(() => {
       loadDashboardData(true);
-      loadHierarchyData(true);
-    }, 4500);
+    }, 8000);
 
     return () => {
       if (ws) {
@@ -908,27 +938,96 @@ export default function App() {
     }
   };
 
+  const handleOptimisticEntityUpdated = useCallback((entityType: string, patch: any) => {
+    if (!patch) return;
+    const t = String(entityType || '').toLowerCase();
+    const targetId = patch.id;
+    const targetCode = patch.client_code || patch.clientCode;
+    if (t.includes('client')) {
+      setClients(prev => prev.map(c =>
+        (c.id === targetId || (targetCode && c.client_code === targetCode)) ? { ...c, ...patch } : c
+      ));
+    } else if (t.includes('sub')) {
+      setSubBrokers(prev => prev.map(sb => sb.id === targetId ? { ...sb, ...patch } : sb));
+      if (patch.broker_id || patch.brokerId || patch.master_id || patch.masterId) {
+        const bId = patch.broker_id ?? patch.brokerId;
+        const bName = patch.broker_name ?? patch.brokerName;
+        const mId = patch.master_id ?? patch.masterId;
+        const mName = patch.master_name ?? patch.masterName;
+        setClients(prev => prev.map(c =>
+          (c.sub_broker_id === targetId || (c as any).subBrokerId === targetId)
+            ? {
+                ...c,
+                ...(bId !== undefined ? { broker_id: bId, broker_name: bName || (c as any).broker_name, broker: bName || (c as any).broker } : {}),
+                ...(mId !== undefined ? { master_id: mId, master_name: mName || (c as any).master_name, master: mName || (c as any).master } : {})
+              }
+            : c
+        ));
+      }
+    } else if (t.includes('broker')) {
+      setBrokers(prev => prev.map(b => b.id === targetId ? { ...b, ...patch } : b));
+      if (patch.master_id || patch.masterId) {
+        const mId = patch.master_id ?? patch.masterId;
+        const mName = patch.master_name ?? patch.masterName;
+        setSubBrokers(prev => prev.map(sb =>
+          (sb.broker_id === targetId || (sb as any).brokerId === targetId)
+            ? { ...sb, master_id: mId, master_name: mName } as any
+            : sb
+        ));
+        setClients(prev => prev.map(c =>
+          ((c as any).broker_id === targetId || (c as any).brokerId === targetId)
+            ? { ...c, master_id: mId, master_name: mName, master: mName } as any
+            : c
+        ));
+      }
+    } else if (t.includes('master')) {
+      setMasters(prev => prev.map(m => m.id === targetId ? { ...m, ...patch } : m));
+    }
+  }, []);
+
+  const handleOptimisticEntityDeleted = useCallback((entityType: string, id: string) => {
+    const t = String(entityType || '').toLowerCase();
+    if (t.includes('client')) {
+      setClients(prev => prev.filter(c => c.id !== id && c.client_code !== id));
+      setClientsTotal(prev => Math.max(0, prev - 1));
+    } else if (t.includes('sub')) {
+      setSubBrokers(prev => prev.filter(sb => sb.id !== id));
+    } else if (t.includes('broker')) {
+      setBrokers(prev => prev.filter(b => b.id !== id));
+    } else if (t.includes('master')) {
+      setMasters(prev => prev.filter(m => m.id !== id));
+    }
+  }, []);
+
   const handleToggleEntityStatus = async (
     type: string,
     id: string,
     currentStatus: string
   ) => {
-    const newStatus = currentStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    const prevStatus = (currentStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
+    const newStatus = prevStatus === 'ACTIVE' ? 'SUSPENDED' : 'ACTIVE';
+    handleOptimisticEntityUpdated(type, { id, status: newStatus, account: newStatus });
     try {
-      const res = await fetch(`/api/admin/${type}/${id}/status`, {
+      const res = await apiFetch(`/api/admin/${type}/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus })
       });
       if (res.ok) {
+        const updated = await res.json().catch(() => null);
+        if (updated) {
+          handleOptimisticEntityUpdated(type, { ...updated, id, status: updated.status || newStatus, account: updated.status || newStatus });
+        }
         showToast(`${type} status updated to ${newStatus}`, 'success');
-        await loadHierarchyData();
-        await loadDashboardData();
       } else {
+        handleOptimisticEntityUpdated(type, { id, status: prevStatus, account: prevStatus });
         showToast(`Failed to update ${type} status`, 'warning');
+        throw new Error(`Failed to update ${type} status`);
       }
-    } catch {
+    } catch (err) {
+      handleOptimisticEntityUpdated(type, { id, status: prevStatus, account: prevStatus });
       showToast(`Error updating ${type} status`, 'warning');
+      throw err;
     }
   };
 
@@ -1330,6 +1429,9 @@ export default function App() {
                     await loadHierarchyData();
                     await loadDashboardData();
                   }}
+                  totalClientsCount={clientsTotal}
+                  onEntityUpdated={handleOptimisticEntityUpdated}
+                  onEntityDeleted={handleOptimisticEntityDeleted}
                   currentUser={currentUser}
                 />
               )}

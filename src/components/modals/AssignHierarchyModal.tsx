@@ -11,7 +11,7 @@ export interface AssignHierarchyModalProps {
   brokers: Broker[];
   subBrokers: SubBroker[];
   currentUser?: { role?: string; hierarchy_id?: string; name?: string } | null;
-  onSuccess?: () => void;
+  onSuccess?: (updatedClient?: any) => void;
   onNotify?: (message: string, type?: 'info' | 'success' | 'warning') => void;
 }
 
@@ -175,13 +175,33 @@ export const AssignHierarchyModal: React.FC<AssignHierarchyModalProps> = ({
       }
 
       const clientName = client.name || client.id;
+      const resolvedMasterObj = masters.find(m => m.id === selectedMasterId);
+      const resolvedBrokerObj = brokers.find(b => b.id === selectedBrokerId);
+      const resolvedSubObj = subBrokers.find(sb => sb.id === selectedSubBrokerId);
+      const updatedClientPayload = data?.client || {
+        ...client,
+        master_id: selectedMasterId || null,
+        masterId: selectedMasterId || null,
+        master_name: resolvedMasterObj?.name || 'Unassigned',
+        masterName: resolvedMasterObj?.name || 'Unassigned',
+        master: resolvedMasterObj?.name || 'Unassigned',
+        broker_id: selectedBrokerId || null,
+        brokerId: selectedBrokerId || null,
+        broker_name: resolvedBrokerObj?.name || 'Unassigned',
+        brokerName: resolvedBrokerObj?.name || 'Unassigned',
+        broker: resolvedBrokerObj?.name || 'Unassigned',
+        sub_broker_id: selectedSubBrokerId || null,
+        subBrokerId: selectedSubBrokerId || null,
+        sub_broker_name: resolvedSubObj?.name || 'Unassigned',
+        subBrokerName: resolvedSubObj?.name || 'Unassigned'
+      };
       onClose();
       if (onNotify) {
         onNotify(`Hierarchy assigned & synced for ${clientName}`, 'success');
       }
 
       if (onSuccess) {
-        void Promise.resolve(onSuccess()).catch(() => {});
+        void Promise.resolve(onSuccess(updatedClientPayload)).catch(() => {});
       }
     } catch (err: any) {
       console.error('[AssignHierarchyModal] Error:', err);

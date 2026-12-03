@@ -19,7 +19,9 @@ export function generateReferralCode(prefix: 'MST' | 'BRK' | 'SUB', seed?: strin
 }
 import {
   ITradingDataProvider,
-  EntityStatus
+  EntityStatus,
+  ClientQueryOptions,
+  PaginatedClientsResult
 } from './TradingDataProvider.ts';
 import {
   DashboardKPIs,
@@ -85,6 +87,8 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   private supportRepliesMap: Map<string, any[]> = new Map();
   // Last-known-good in-memory failover cache used immediately if PostgreSQL times out or drops connections
   private lastGoodCache: Map<string, { data: any; timestamp: number }> = new Map();
+  private inFlightRequests: Map<string, Promise<any>> = new Map();
+  private clientsPageCache: Map<string, { data: PaginatedClientsResult; expiresAt: number }> = new Map();
   private hierarchyColsPromise: Promise<void> | null = null;
   private hierarchyColsReady = false;
   private suspiciousAlertsList: any[] = [
@@ -97,8 +101,170 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     this.pool = customPool;
   }
 
+  private coalesce<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    const existing = this.inFlightRequests.get(key);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+    const promise = fn().finally(() => {
+      this.inFlightRequests.delete(key);
+    });
+    this.inFlightRequests.set(key, promise);
+    return promise;
+  }
+
+  private setClientsPageCache(key: string, data: PaginatedClientsResult, ttlMs = 4000): void {
+    const now = Date.now();
+    this.clientsPageCache.set(key, { data, expiresAt: now + ttlMs });
+    if (this.clientsPageCache.size > 20) {
+      for (const [k, entry] of this.clientsPageCache.entries()) {
+        if (entry.expiresAt <= now) this.clientsPageCache.delete(k);
+      }
+      while (this.clientsPageCache.size > 20) {
+        const firstKey = this.clientsPageCache.keys().next().value;
+        if (!firstKey) break;
+        this.clientsPageCache.delete(firstKey);
+      }
+    }
+  }
+
+  public upsertClientInCache(patch: Partial<Client> & Record<string, any>): void {
+    const id = String(patch.id || '').trim();
+    const code = String(patch.client_code || patch.clientCode || '').trim();
+    if (!id && !code) return;
+
+    const matches = (c: any) =>
+      (id && (c.id === id || c.client_code === id || c.clientCode === id)) ||
+      (code && (c.id === code || c.client_code === code || c.clientCode === code));
+
+    for (const entry of this.clientsPageCache.values()) {
+      let updatedAny = false;
+      const idx = entry.data.clients.findIndex(matches);
+      if (idx >= 0) {
+        entry.data.clients[idx] = { ...entry.data.clients[idx], ...patch } as Client;
+        updatedAny = true;
+      }
+      if (!updatedAny && entry.data.page === 1 && patch.name) {
+        entry.data.clients = [patch as Client, ...entry.data.clients].slice(0, entry.data.limit);
+        entry.data.total += 1;
+        entry.data.totalPages = Math.max(1, Math.ceil(entry.data.total / entry.data.limit));
+      }
+    }
+
+    for (const [k, entry] of this.lastGoodCache.entries()) {
+      if ((k.startsWith('clients:') || k.startsWith('downline:')) && Array.isArray(entry.data)) {
+        const idx = entry.data.findIndex(matches);
+        if (idx >= 0) {
+          entry.data[idx] = { ...entry.data[idx], ...patch };
+        }
+      }
+    }
+  }
+
+  public removeClientFromCache(id: string): void {
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
+    const isMatch = (c: any) => c.id === cleanId || c.client_code === cleanId || c.clientCode === cleanId;
+    for (const entry of this.clientsPageCache.values()) {
+      const before = entry.data.clients.length;
+      if (before > 0) {
+        entry.data.clients = entry.data.clients.filter(c => !isMatch(c));
+        if (entry.data.clients.length < before) {
+          entry.data.total = Math.max(0, entry.data.total - 1);
+          entry.data.totalPages = Math.max(1, Math.ceil(entry.data.total / entry.data.limit));
+        }
+      }
+    }
+    for (const [k, entry] of this.lastGoodCache.entries()) {
+      if ((k.startsWith('clients:') || k.startsWith('downline:')) && Array.isArray(entry.data)) {
+        entry.data = entry.data.filter((c: any) => !isMatch(c));
+      }
+    }
+  }
+
+  public cascadeMasterReassignInCache(brokerId: string, masterId: string | null, masterName: string | null): void {
+    const cleanBrokerId = String(brokerId || '').trim();
+    if (!cleanBrokerId) return;
+    const brokerPatch = {
+      master_id: masterId,
+      masterId,
+      master_name: masterName,
+      masterName,
+      master: masterName,
+      parentMaster: masterName
+    };
+    const existingBroker = this.createdBrokersMap.get(cleanBrokerId);
+    if (existingBroker) {
+      this.createdBrokersMap.set(cleanBrokerId, { ...existingBroker, ...brokerPatch } as Broker);
+    }
+    for (const [sbId, sb] of this.createdSubBrokersMap.entries()) {
+      if (sb.broker_id === cleanBrokerId || (sb as any).brokerId === cleanBrokerId) {
+        this.createdSubBrokersMap.set(sbId, { ...sb, master_id: masterId, masterId, master_name: masterName, masterName } as any);
+      }
+    }
+    for (const entry of this.clientsPageCache.values()) {
+      for (let i = 0; i < entry.data.clients.length; i++) {
+        const c: any = entry.data.clients[i];
+        if (c.broker_id === cleanBrokerId || c.brokerId === cleanBrokerId) {
+          entry.data.clients[i] = { ...c, ...brokerPatch };
+        }
+      }
+    }
+    for (const [, ov] of this.clientOverrides.entries()) {
+      if (ov.brokerId === cleanBrokerId) {
+        ov.masterId = masterId;
+        ov.masterName = masterName;
+      }
+    }
+  }
+
+  public cascadeBrokerReassignInCache(
+    subBrokerId: string,
+    brokerId: string | null,
+    brokerName: string | null,
+    masterId: string | null,
+    masterName: string | null
+  ): void {
+    const cleanSubId = String(subBrokerId || '').trim();
+    if (!cleanSubId) return;
+    const subPatch = {
+      broker_id: brokerId,
+      brokerId,
+      broker_name: brokerName,
+      brokerName,
+      parentBroker: brokerName,
+      broker: brokerName,
+      master_id: masterId,
+      masterId,
+      master_name: masterName,
+      masterName,
+      master: masterName
+    };
+    const existingSub = this.createdSubBrokersMap.get(cleanSubId);
+    if (existingSub) {
+      this.createdSubBrokersMap.set(cleanSubId, { ...existingSub, ...subPatch } as any);
+    }
+    for (const entry of this.clientsPageCache.values()) {
+      for (let i = 0; i < entry.data.clients.length; i++) {
+        const c: any = entry.data.clients[i];
+        if (c.sub_broker_id === cleanSubId || c.subBrokerId === cleanSubId) {
+          entry.data.clients[i] = { ...c, ...subPatch };
+        }
+      }
+    }
+    for (const [, ov] of this.clientOverrides.entries()) {
+      if (ov.subBrokerId === cleanSubId) {
+        ov.brokerId = brokerId;
+        ov.brokerName = brokerName;
+        ov.masterId = masterId;
+        ov.masterName = masterName;
+      }
+    }
+  }
+
   public clearCache(): void {
     this.lastGoodCache.clear();
+    this.clientsPageCache.clear();
   }
 
   public syncHierarchyEntity(type: string, entity: any): void {
@@ -109,8 +275,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       this.createdBrokersMap.set(entity.id, entity);
     } else if (t.includes('master')) {
       this.createdMastersMap.set(entity.id, entity);
+    } else if (t.includes('client')) {
+      this.upsertClientInCache(entity);
     }
-    this.clearCache();
   }
 
   private async executeQuery<T = any>(text: string, params?: any[]): Promise<pg.QueryResult<T>> {
@@ -536,8 +703,10 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   // ----------------------------------------------------
   async getDashboardKPIs(tenantId?: string): Promise<DashboardKPIs> {
     const scope = this.isDefaultOrGlobalTenant(tenantId) ? undefined : this.normalizeScope(tenantId);
-    const tenantFilter = scope ? 'WHERE tenant_id = $1' : '';
-    const params = scope ? [scope] : [];
+    const kpiCacheKey = `kpis:${scope || 'ALL'}`;
+    return this.coalesce(kpiCacheKey, async () => {
+      const tenantFilter = scope ? 'WHERE tenant_id = $1' : '';
+      const params = scope ? [scope] : [];
 
     // Every individual SQL query is wrapped in its own try/catch via safeQuery so missing columns/tables NEVER crash dashboard telemetry
     const [
@@ -804,6 +973,24 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       this.lastGoodCache.set(kpiCacheKey, { data: kpiPayload, timestamp: Date.now() });
     }
     return kpiPayload;
+    });
+  }
+
+  async getDashboardMetrics(tenantId?: string): Promise<DashboardKPIs> {
+    return this.getDashboardKPIs(tenantId);
+  }
+
+  async getLiveTradingSnapshot(tenantId?: string): Promise<{ positions: any[]; quotes: Record<string, any> }> {
+    const scope = this.isDefaultOrGlobalTenant(tenantId) ? undefined : this.normalizeScope(tenantId);
+    const snapKey = `liveSnapshot:${scope || 'ALL'}`;
+    return this.coalesce(snapKey, async () => {
+      const [snapRes, positions] = await Promise.all([
+        tradingPlatformClient.getLiveSnapshot(tenantId).catch(() => ({ success: false, data: null } as any)),
+        this.getPositions(tenantId).catch(() => [])
+      ]);
+      const quotes = snapRes?.success ? (snapRes.data?.quotes || snapRes.data?.prices || {}) : {};
+      return { positions, quotes };
+    });
   }
 
   async getVolumeCommissionChart(tenantId?: string, timeRange: string = '7d'): Promise<VolumeCommissionChartPoint[]> {
@@ -1295,7 +1482,6 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     } as any;
 
     this.createdMastersMap.set(masterResult.id, masterResult);
-    try { tradingPlatformClient.clearCache(); } catch {}
     return masterResult;
   }
 
@@ -1305,8 +1491,42 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       [status, id]
     );
     if (res.rows.length === 0) return null;
-    const list = await this.getMasters();
-    return list.find(m => m.id === id) || null;
+    const r = res.rows[0];
+    this.executeQuery(
+      'UPDATE users SET status = $1, is_suspended = $2, updated_at = CURRENT_TIMESTAMP WHERE hierarchy_id = $3 OR id = $3',
+      [status, String(status).toUpperCase() === 'SUSPENDED', id]
+    ).catch(() => {});
+
+    const refCode = r.referral_code || generateReferralCode('MST', r.id);
+    const commShare = r.commission_share !== null && r.commission_share !== undefined
+      ? Number(r.commission_share)
+      : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+    const updated: Master = {
+      id: r.id,
+      tenant_id: r.tenant_id,
+      tenant_name: 'Central Master',
+      name: r.name,
+      company: r.company || r.name,
+      code: r.code,
+      referralCode: refCode,
+      referral_code: refCode,
+      email: r.email,
+      phone: r.phone || '',
+      status: r.status as 'ACTIVE' | 'SUSPENDED',
+      brokers_count: r.brokers_count || 0,
+      clients_count: r.clients_count || 0,
+      turnover: r.turnover || '₹0',
+      commission: r.commission || `${commShare}%`,
+      commission_earned: r.commission || `${commShare}%`,
+      commissionShare: commShare,
+      commission_share: commShare,
+      region: 'North India',
+      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+    } as Master;
+    if (this.createdMastersMap.has(id)) {
+      this.createdMastersMap.set(id, { ...this.createdMastersMap.get(id)!, ...updated });
+    }
+    return updated;
   }
 
   async updateMaster(id: string, data: Partial<Master>): Promise<Master | null> {
@@ -1326,12 +1546,17 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       fields.push(`commission_share = $${params.length}`);
     }
 
+    let r: any = null;
     if (fields.length > 0) {
       params.push(id);
-      await this.executeQuery(
-        `UPDATE masters SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = $${params.length}`,
+      const updRes = await this.executeQuery(
+        `UPDATE masters SET ${fields.join(', ')}, updated_at = CURRENT_TIMESTAMP WHERE id = $${params.length} RETURNING *`,
         params
       );
+      r = updRes.rows[0] || null;
+    } else {
+      const selRes = await this.executeQuery('SELECT * FROM masters WHERE id = $1 LIMIT 1', [id]).catch(() => ({ rows: [] }));
+      r = selRes.rows[0] || null;
     }
 
     if (this.createdMastersMap.has(id)) {
@@ -1339,8 +1564,36 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       this.createdMastersMap.set(id, { ...existing, ...data });
     }
 
-    const list = await this.getMasters();
-    return list.find(m => m.id === id) || null;
+    if (!r) {
+      return this.createdMastersMap.get(id) || null;
+    }
+
+    const refCode = r.referral_code || generateReferralCode('MST', r.id);
+    const commShare = r.commission_share !== null && r.commission_share !== undefined
+      ? Number(r.commission_share)
+      : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+    return {
+      id: r.id,
+      tenant_id: r.tenant_id,
+      tenant_name: 'Central Master',
+      name: r.name,
+      company: r.company || r.name,
+      code: r.code,
+      referralCode: refCode,
+      referral_code: refCode,
+      email: r.email,
+      phone: r.phone || '',
+      status: r.status as 'ACTIVE' | 'SUSPENDED',
+      brokers_count: r.brokers_count || 0,
+      clients_count: r.clients_count || 0,
+      turnover: r.turnover || '₹0',
+      commission: r.commission || `${commShare}%`,
+      commission_earned: r.commission || `${commShare}%`,
+      commissionShare: commShare,
+      commission_share: commShare,
+      region: 'North India',
+      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+    } as Master;
   }
 
   async deleteMaster(id: string, reassignToMasterId?: string): Promise<{ success: boolean; reassignedBrokersCount: number; targetMasterId?: string; error?: string }> {
@@ -1572,17 +1825,55 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     } as any;
 
     this.createdBrokersMap.set(brokerResult.id, brokerResult);
-    try { tradingPlatformClient.clearCache(); } catch {}
     return brokerResult;
   }
 
   async updateBrokerStatus(id: string, status: EntityStatus): Promise<Broker | null> {
-    await this.executeQuery(
-      'UPDATE brokers SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+    const res = await this.executeQuery(
+      'UPDATE brokers SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
       [status, id]
     );
-    const list = await this.getBrokers();
-    return list.find(b => b.id === id) || null;
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    this.executeQuery(
+      'UPDATE users SET status = $1, is_suspended = $2, updated_at = CURRENT_TIMESTAMP WHERE hierarchy_id = $3 OR id = $3',
+      [status, String(status).toUpperCase() === 'SUSPENDED', id]
+    ).catch(() => {});
+
+    const commShare = r.commission_share !== null && r.commission_share !== undefined
+      ? Number(r.commission_share)
+      : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+    const updated: Broker = {
+      id: r.id,
+      master_id: r.master_id,
+      masterId: r.master_id,
+      master_name: r.master_name || 'Master Admin',
+      masterName: r.master_name || 'Master Admin',
+      parentMaster: r.master_name || 'Master Admin',
+      master: r.master_name || 'Master Admin',
+      tenant_id: r.tenant_id,
+      tenant_name: 'Alpha Prime Capital',
+      name: r.name,
+      company: r.company || r.name,
+      code: r.code,
+      referralCode: r.referral_code || generateReferralCode('BRK', r.id),
+      referral_code: r.referral_code || generateReferralCode('BRK', r.id),
+      email: r.email,
+      phone: r.phone || '',
+      status: r.status as 'ACTIVE' | 'SUSPENDED',
+      sub_brokers_count: r.sub_brokers_count || 0,
+      clients_count: r.clients_count || 0,
+      turnover: r.turnover || '₹0',
+      commission: r.commission || `${commShare}%`,
+      commission_earned: r.commission || `${commShare}%`,
+      commissionShare: commShare,
+      commission_share: commShare,
+      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+    } as Broker;
+    if (this.createdBrokersMap.has(id)) {
+      this.createdBrokersMap.set(id, { ...this.createdBrokersMap.get(id)!, ...updated });
+    }
+    return updated;
   }
 
   private async ensureHierarchyColumnsReady(): Promise<void> {
@@ -1653,7 +1944,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       const existing = this.createdBrokersMap.get(id)!;
       this.createdBrokersMap.set(id, { ...existing, ...data });
     }
-    this.clearCache();
+    if (masterId !== undefined) {
+      this.cascadeMasterReassignInCache(id, masterId ?? null, mName ?? null);
+    }
 
     const rowRes = await this.executeQuery(
       `SELECT b.*, t.name as tenant_name, m.name as parent_master_name
@@ -1697,8 +1990,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       } as Broker;
     }
 
-    const list = await this.getBrokers();
-    return list.find(b => b.id === id) || null;
+    return this.createdBrokersMap.get(id) || null;
   }
 
   async deleteBroker(id: string, reassignToBrokerId?: string): Promise<{ success: boolean; reassignedSubBrokersCount: number; targetBrokerId?: string; error?: string }> {
@@ -1923,17 +2215,54 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     } as any;
 
     this.createdSubBrokersMap.set(subBrokerResult.id, subBrokerResult);
-    try { tradingPlatformClient.clearCache(); } catch {}
     return subBrokerResult;
   }
 
   async updateSubBrokerStatus(id: string, status: EntityStatus): Promise<SubBroker | null> {
-    await this.executeQuery(
-      'UPDATE sub_brokers SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+    const res = await this.executeQuery(
+      'UPDATE sub_brokers SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING *',
       [status, id]
     );
-    const list = await this.getSubBrokers();
-    return list.find(sb => sb.id === id) || null;
+    if (res.rows.length === 0) return null;
+    const r = res.rows[0];
+    this.executeQuery(
+      'UPDATE users SET status = $1, is_suspended = $2, updated_at = CURRENT_TIMESTAMP WHERE hierarchy_id = $3 OR id = $3',
+      [status, String(status).toUpperCase() === 'SUSPENDED', id]
+    ).catch(() => {});
+
+    const commShare = r.commission_share !== null && r.commission_share !== undefined
+      ? Number(r.commission_share)
+      : (parseFloat(String(r.commission || '').replace(/[^0-9.]/g, '')) || 0);
+    const updated: SubBroker = {
+      id: r.id,
+      broker_id: r.broker_id,
+      brokerId: r.broker_id,
+      broker_name: r.broker_name || 'Broker Admin',
+      brokerName: r.broker_name || 'Broker Admin',
+      parentBroker: r.broker_name || 'Broker Admin',
+      master_id: r.master_id,
+      masterId: r.master_id,
+      tenant_id: r.tenant_id,
+      tenant_name: 'Alpha Prime Capital',
+      name: r.name,
+      code: r.code,
+      referralCode: r.referral_code || generateReferralCode('SUB', r.id),
+      referral_code: r.referral_code || generateReferralCode('SUB', r.id),
+      email: r.email,
+      phone: r.phone || '',
+      status: r.status as 'ACTIVE' | 'SUSPENDED',
+      clients_count: r.clients_count || 0,
+      turnover: r.turnover || '₹0',
+      commission: r.commission || `${commShare}%`,
+      commission_earned: r.commission || `${commShare}%`,
+      commissionShare: commShare,
+      commission_share: commShare,
+      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : new Date().toISOString().split('T')[0]
+    } as SubBroker;
+    if (this.createdSubBrokersMap.has(id)) {
+      this.createdSubBrokersMap.set(id, { ...this.createdSubBrokersMap.get(id)!, ...updated });
+    }
+    return updated;
   }
 
   async updateSubBroker(id: string, data: Partial<SubBroker>): Promise<SubBroker | null> {
@@ -1982,7 +2311,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       const existing = this.createdSubBrokersMap.get(id)!;
       this.createdSubBrokersMap.set(id, { ...existing, ...data });
     }
-    this.clearCache();
+    if (brokerId !== undefined) {
+      this.cascadeBrokerReassignInCache(id, brokerId ?? null, bName ?? null, masterId ?? null, masterName ?? null);
+    }
 
     const rowRes = await this.executeQuery(
       `SELECT sb.*, t.name as tenant_name, b.name as parent_broker_name
@@ -2025,8 +2356,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       };
     }
 
-    const list = await this.getSubBrokers();
-    return list.find(sb => sb.id === id) || null;
+    return this.createdSubBrokersMap.get(id) || null;
   }
 
   async deleteSubBroker(id: string, reassignToSubBrokerId?: string): Promise<{ success: boolean; reassignedClientsCount: number; targetSubBrokerId?: string; error?: string }> {
@@ -2086,244 +2416,317 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   // ----------------------------------------------------
-  // HIERARCHY: CLIENTS
+  // HIERARCHY: CLIENTS (Server-Side SQL Pagination + Request Coalescing)
   // ----------------------------------------------------
-  async getClients(tenantId?: string, subBrokerId?: string): Promise<Client[]> {
+  async getClientsPaginated(
+    tenantId?: string,
+    subBrokerId?: string,
+    options?: ClientQueryOptions
+  ): Promise<PaginatedClientsResult> {
+    const isExport = Boolean(options?.export);
+    const page = Math.max(1, Number(options?.page || 1) || 1);
+    const limit = isExport
+      ? Math.min(10000, Math.max(1, Number(options?.limit || 5000) || 5000))
+      : Math.min(200, Math.max(1, Number(options?.limit || 50) || 50));
+    const offset = (page - 1) * limit;
+
+    const effectiveSubBrokerId = options?.subBrokerId || subBrokerId || '';
+    const effectiveBrokerId = options?.brokerId || '';
+    const effectiveMasterId = options?.masterId || '';
+    const effectiveStatus = options?.status ? String(options.status).trim().toUpperCase() : '';
+    const effectiveKyc = options?.kycStatus ? String(options.kycStatus).trim().toUpperCase() : '';
+    const cleanSearch = options?.search ? String(options.search).trim() : '';
+
     const defaultTenants = new Set(['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', '']);
-    let sql = `
-      SELECT c.*, t.name as tenant_name,
-             COALESCE(c.sub_broker_name, sb.name) as parent_sub_broker_name,
-             COALESCE(c.broker_name, b.name) as parent_broker_name,
-             COALESCE(c.master_name, m.name) as parent_master_name,
-             COALESCE(c.broker_id, sb.broker_id) as resolved_broker_id,
-             COALESCE(c.master_id, b.master_id) as resolved_master_id
-      FROM clients c
-      LEFT JOIN tenants t ON c.tenant_id = t.id
-      LEFT JOIN sub_brokers sb ON c.sub_broker_id = sb.id
-      LEFT JOIN brokers b ON COALESCE(c.broker_id, sb.broker_id) = b.id
-      LEFT JOIN masters m ON COALESCE(c.master_id, b.master_id) = m.id
-      WHERE 1=1
-    `;
-    const params: any[] = [];
+    const scopeTenant = tenantId && !defaultTenants.has(tenantId) ? tenantId : '';
 
-    if (tenantId && !defaultTenants.has(tenantId)) {
-      params.push(tenantId);
-      sql += ` AND c.tenant_id = $${params.length}`;
-    }
-    if (subBrokerId) {
-      params.push(subBrokerId);
-      sql += ` AND c.sub_broker_id = $${params.length}`;
+    const cacheKey = `clients:${scopeTenant || 'ALL'}:m=${effectiveMasterId}:b=${effectiveBrokerId}:sb=${effectiveSubBrokerId}:st=${effectiveStatus}:kyc=${effectiveKyc}:q=${cleanSearch.toLowerCase()}:p=${page}:l=${limit}:e=${isExport ? 1 : 0}`;
+    if (!isExport) {
+      const cached = this.clientsPageCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.data;
+      }
     }
 
-    sql += ' ORDER BY c.created_at ASC';
-    const res = await this.executeQuery(sql, params).catch(() => ({ rows: [] }));
+    return this.coalesce(cacheKey, async () => {
+      const whereClauses: string[] = ['1=1'];
+      const params: any[] = [];
 
-    const dbClients: Client[] = res.rows.map(r => ({
-      id: r.id,
-      client_code: r.client_code,
-      sub_broker_id: r.sub_broker_id,
-      sub_broker_name: r.parent_sub_broker_name || r.sub_broker_name || (r.sub_broker_id ? 'Sub-Broker Admin' : 'Unassigned'),
-      broker_id: r.broker_id || r.resolved_broker_id,
-      broker_name: r.parent_broker_name || r.broker_name || 'Apex Broking',
-      broker: r.parent_broker_name || r.broker_name || 'Apex Broking',
-      master_id: r.master_id || r.resolved_master_id,
-      master_name: r.parent_master_name || r.master_name || 'Alpha Prime Master',
-      master: r.parent_master_name || r.master_name || 'Alpha Prime Master',
-      tenant_id: r.tenant_id,
-      tenant_name: r.tenant_name || 'Alpha Prime Capital',
-      name: r.name,
-      email: r.email,
-      phone: r.phone || '',
-      status: r.status as 'ACTIVE' | 'SUSPENDED',
-      account: r.status,
-      kyc_status: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')) as KYCStatus,
-      kyc: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')),
-      balance: `₹${parseFloat(r.balance || '0').toLocaleString('en-IN')}`,
-      wallet_balance: parseFloat(r.balance || '0'),
-      available_margin: parseFloat(r.equity || '0'),
-      todays_pl: 0,
-      pl: '+₹0',
-      pnl: 0,
-      open_positions_count: 0,
-      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-01-01'
-    } as any));
-
-    // Actively fetch live authoritative clients from Trading Platform API
-    try {
-      const liveRes = await tradingPlatformClient.getLiveClients(tenantId);
-      const remoteClients = Array.isArray(liveRes.data?.clients)
-        ? liveRes.data.clients
-        : (Array.isArray(liveRes.data?.items) ? liveRes.data.items : (Array.isArray(liveRes.data) ? liveRes.data : []));
-
-      if (liveRes.success && remoteClients && remoteClients.length > 0) {
-        // Build fast remote lookup map for authoritative live balance sync
-        const remoteClientMap = new Map<string, any>();
-        for (const rc of remoteClients) {
-          const keys = [
-            rc.id,
-            rc.userId,
-            rc.user_id,
-            rc.clientCode,
-            rc.client_code,
-            rc.email
-          ].filter(Boolean);
-          for (const k of keys) {
-            remoteClientMap.set(String(k).toLowerCase().trim(), rc);
-          }
+      if (scopeTenant) {
+        params.push(scopeTenant);
+        whereClauses.push(`c.tenant_id = $${params.length}`);
+      }
+      if (effectiveSubBrokerId) {
+        params.push(effectiveSubBrokerId);
+        whereClauses.push(`(c.sub_broker_id = $${params.length} OR LOWER(COALESCE(c.sub_broker_name, sb.name, '')) = LOWER($${params.length}))`);
+      }
+      if (effectiveBrokerId) {
+        params.push(effectiveBrokerId);
+        whereClauses.push(`(COALESCE(NULLIF(c.broker_id, ''), sb.broker_id) = $${params.length} OR LOWER(COALESCE(c.broker_name, b.name, '')) = LOWER($${params.length}))`);
+      }
+      if (effectiveMasterId) {
+        params.push(effectiveMasterId);
+        whereClauses.push(`(COALESCE(NULLIF(c.master_id, ''), b.master_id, sb.master_id) = $${params.length} OR LOWER(COALESCE(c.master_name, m.name, '')) = LOWER($${params.length}))`);
+      }
+      if (effectiveStatus && effectiveStatus !== 'ALL') {
+        params.push(effectiveStatus);
+        whereClauses.push(`UPPER(COALESCE(c.status, 'ACTIVE')) = $${params.length}`);
+      }
+      if (effectiveKyc && effectiveKyc !== 'ALL') {
+        if (effectiveKyc === 'APPROVED' || effectiveKyc === 'VERIFIED') {
+          whereClauses.push(`UPPER(COALESCE(c.kyc_status, 'APPROVED')) IN ('APPROVED', 'VERIFIED')`);
+        } else {
+          params.push(effectiveKyc);
+          whereClauses.push(`UPPER(COALESCE(c.kyc_status, 'APPROVED')) = $${params.length}`);
         }
+      }
+      if (cleanSearch) {
+        params.push(`%${cleanSearch}%`);
+        const pIdx = `$${params.length}`;
+        whereClauses.push(`(
+          c.id ILIKE ${pIdx}
+          OR COALESCE(c.client_code, '') ILIKE ${pIdx}
+          OR COALESCE(c.name, '') ILIKE ${pIdx}
+          OR COALESCE(c.email, '') ILIKE ${pIdx}
+          OR COALESCE(c.phone, '') ILIKE ${pIdx}
+          OR COALESCE(c.broker_name, b.name, '') ILIKE ${pIdx}
+          OR COALESCE(c.master_name, m.name, '') ILIKE ${pIdx}
+          OR COALESCE(c.sub_broker_name, sb.name, '') ILIKE ${pIdx}
+        )`);
+      }
 
-        // Authoritative Live Balance Sync for existing PostgreSQL clients:
-        // ALWAYS treat Trading Platform's live balance/availableBalance/walletBalance as the single source of truth
-        for (const c of dbClients) {
-          const cId = String(c.id || '').toLowerCase().trim();
-          const cCode = String(c.client_code || '').toLowerCase().trim();
-          const cEmail = String(c.email || '').toLowerCase().trim();
-          const rc = remoteClientMap.get(cId) || (cCode && remoteClientMap.get(cCode)) || (cEmail && remoteClientMap.get(cEmail));
+      const whereSql = whereClauses.join(' AND ');
+      const joinsSql = `
+        FROM clients c
+        LEFT JOIN tenants t ON c.tenant_id = t.id
+        LEFT JOIN sub_brokers sb ON c.sub_broker_id = sb.id
+        LEFT JOIN brokers b ON COALESCE(c.broker_id, sb.broker_id) = b.id
+        LEFT JOIN masters m ON COALESCE(c.master_id, b.master_id) = m.id
+      `;
 
-          if (rc) {
-            const rawLiveBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance;
-            if (rawLiveBal !== undefined && rawLiveBal !== null && rawLiveBal !== '') {
-              const liveBal = parseCleanNumber(rawLiveBal);
-              const currentDbBal = parseFloat(String(c.wallet_balance || (c as any).balance || '0').replace(/[^0-9.-]/g, '')) || 0;
+      const countSql = `SELECT COUNT(*) as total ${joinsSql} WHERE ${whereSql}`;
+      const limitParamIdx = params.length + 1;
+      const offsetParamIdx = params.length + 2;
+      const selectSql = `
+        SELECT c.*, t.name as tenant_name,
+               COALESCE(c.sub_broker_name, sb.name) as parent_sub_broker_name,
+               COALESCE(c.broker_name, b.name) as parent_broker_name,
+               COALESCE(c.master_name, m.name) as parent_master_name,
+               COALESCE(c.broker_id, sb.broker_id) as resolved_broker_id,
+               COALESCE(c.master_id, b.master_id) as resolved_master_id
+        ${joinsSql}
+        WHERE ${whereSql}
+        ORDER BY COALESCE(c.updated_at, c.created_at) DESC, c.created_at DESC
+        LIMIT $${limitParamIdx} OFFSET $${offsetParamIdx}
+      `;
 
-              c.wallet_balance = liveBal;
-              c.balance = `₹${liveBal.toLocaleString('en-IN')}`;
-              if (rc.equity !== undefined || rc.available_margin !== undefined) {
-                c.available_margin = parseCleanNumber(rc.equity ?? rc.available_margin);
-              }
+      const raceWithTimeout = <T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))
+        ]);
 
-              // Update clients.balance in PostgreSQL asynchronously when a live balance drift is detected
-              if (Math.abs(currentDbBal - liveBal) > 0.01 && c.id) {
-                this.executeQuery(
-                  'UPDATE clients SET balance = $1, equity = COALESCE($2, equity), updated_at = CURRENT_TIMESTAMP WHERE id = $3 OR client_code = $3',
-                  [liveBal, c.available_margin, c.id]
-                ).catch(() => {});
-                this.executeQuery(
-                  'UPDATE wallets SET balance = $1, available_margin = COALESCE($2, available_margin), updated_at = CURRENT_TIMESTAMP WHERE client_id = $3 OR client_code = $3',
-                  [liveBal, c.available_margin, c.id]
-                ).catch(() => {});
+      const [countRes, res, liveRes, positions] = await Promise.all([
+        this.safeQuery<{ total: string }>(countSql, params, [{ total: '0' }]),
+        this.executeQuery(selectSql, [...params, limit, offset]).catch(() => ({ rows: [] })),
+        !isExport
+          ? raceWithTimeout(
+              tradingPlatformClient
+                .getLiveClients(tenantId, { page, limit, search: cleanSearch || undefined })
+                .catch(() => ({ success: false, data: null } as any)),
+              1500,
+              { success: false, data: null } as any
+            )
+          : Promise.resolve({ success: false, data: null } as any),
+        !isExport
+          ? raceWithTimeout(this.getPositions(tenantId).catch(() => []), 1200, [] as any[])
+          : Promise.resolve([] as any[])
+      ]);
+
+      const totalCount = parseInt(String(countRes.rows[0]?.total || res.rows.length || '0'), 10) || 0;
+
+      const dbClients: Client[] = res.rows.map(r => ({
+        id: r.id,
+        client_code: r.client_code,
+        sub_broker_id: r.sub_broker_id,
+        sub_broker_name: r.parent_sub_broker_name || r.sub_broker_name || (r.sub_broker_id ? 'Sub-Broker Admin' : 'Unassigned'),
+        broker_id: r.broker_id || r.resolved_broker_id,
+        broker_name: r.parent_broker_name || r.broker_name || 'Apex Broking',
+        broker: r.parent_broker_name || r.broker_name || 'Apex Broking',
+        master_id: r.master_id || r.resolved_master_id,
+        master_name: r.parent_master_name || r.master_name || 'Alpha Prime Master',
+        master: r.parent_master_name || r.master_name || 'Alpha Prime Master',
+        tenant_id: r.tenant_id,
+        tenant_name: r.tenant_name || 'Alpha Prime Capital',
+        name: r.name,
+        email: r.email,
+        phone: r.phone || '',
+        status: r.status as 'ACTIVE' | 'SUSPENDED',
+        account: r.status,
+        kyc_status: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')) as KYCStatus,
+        kyc: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')),
+        balance: `₹${parseFloat(r.balance || '0').toLocaleString('en-IN')}`,
+        wallet_balance: parseFloat(r.balance || '0'),
+        available_margin: parseFloat(r.equity || '0'),
+        todays_pl: 0,
+        pl: '+₹0',
+        pnl: 0,
+        open_positions_count: 0,
+        created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-01-01'
+      } as any));
+
+      // Enrich returned page rows with live authoritative wallet balances (bounded, never loads 7,300+ objects into RAM)
+      try {
+        const remoteClients = Array.isArray(liveRes?.data?.clients)
+          ? liveRes.data.clients
+          : (Array.isArray(liveRes?.data?.items) ? liveRes.data.items : (Array.isArray(liveRes?.data) ? liveRes.data : []));
+
+        if (liveRes?.success && remoteClients && remoteClients.length > 0) {
+          const remoteClientMap = new Map<string, any>();
+          for (const rc of remoteClients) {
+            const keys = [rc.id, rc.userId, rc.user_id, rc.clientCode, rc.client_code, rc.email].filter(Boolean);
+            for (const k of keys) {
+              remoteClientMap.set(String(k).toLowerCase().trim(), rc);
+            }
+          }
+
+          for (const c of dbClients) {
+            const cId = String(c.id || '').toLowerCase().trim();
+            const cCode = String(c.client_code || '').toLowerCase().trim();
+            const cEmail = String(c.email || '').toLowerCase().trim();
+            const rc = remoteClientMap.get(cId) || (cCode && remoteClientMap.get(cCode)) || (cEmail && remoteClientMap.get(cEmail));
+
+            if (rc) {
+              const rawLiveBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance;
+              if (rawLiveBal !== undefined && rawLiveBal !== null && rawLiveBal !== '') {
+                const liveBal = parseCleanNumber(rawLiveBal);
+                const currentDbBal = parseFloat(String(c.wallet_balance || (c as any).balance || '0').replace(/[^0-9.-]/g, '')) || 0;
+                c.wallet_balance = liveBal;
+                c.balance = `₹${liveBal.toLocaleString('en-IN')}`;
+                if (rc.equity !== undefined || rc.available_margin !== undefined) {
+                  c.available_margin = parseCleanNumber(rc.equity ?? rc.available_margin);
+                }
+                if (Math.abs(currentDbBal - liveBal) > 0.01 && c.id) {
+                  this.executeQuery(
+                    'UPDATE clients SET balance = $1, equity = COALESCE($2, equity), updated_at = CURRENT_TIMESTAMP WHERE id = $3 OR client_code = $3',
+                    [liveBal, c.available_margin, c.id]
+                  ).catch(() => {});
+                  this.executeQuery(
+                    'UPDATE wallets SET balance = $1, available_margin = COALESCE($2, available_margin), updated_at = CURRENT_TIMESTAMP WHERE client_id = $3 OR client_code = $3',
+                    [liveBal, c.available_margin, c.id]
+                  ).catch(() => {});
+                }
               }
             }
-            // CRITICAL: Local PostgreSQL hierarchy assignment (master_id, broker_id, sub_broker_id)
-            // MUST take priority over stale hierarchy fields from Trading Platform so reassigned clients NEVER revert to their old Master/Broker!
           }
-        }
 
-        const seenKeys = new Set<string>();
-        for (const c of dbClients) {
-          if (c.id) seenKeys.add(String(c.id).toLowerCase().trim());
-          if (c.client_code) seenKeys.add(String(c.client_code).toLowerCase().trim());
-        }
+          // Only fill remaining page slots from remote-only clients if page 1 has spare room (prevents multi-thousand RAM expansion)
+          if (page === 1 && dbClients.length < limit && !effectiveSubBrokerId && !effectiveBrokerId && !effectiveMasterId) {
+            const seenKeys = new Set<string>();
+            for (const c of dbClients) {
+              if (c.id) seenKeys.add(String(c.id).toLowerCase().trim());
+              if (c.client_code) seenKeys.add(String(c.client_code).toLowerCase().trim());
+            }
+            for (const rc of remoteClients) {
+              if (dbClients.length >= limit) break;
+              if (scopeTenant) {
+                const rcTenant = rc.tenantId || rc.tenant_id;
+                if (!rcTenant || rcTenant !== scopeTenant) continue;
+              }
+              const rawCode = rc.clientCode || rc.client_code || rc.userId || rc.id || '';
+              const userKey = String(rawCode).toLowerCase().trim();
+              const userIdKey = rc.userId ? String(rc.userId).toLowerCase().trim() : '';
+              const idKey = rc.id ? String(rc.id).toLowerCase().trim() : '';
+              if (!userKey || userKey.includes('mock_') || userKey.includes('test_') || userKey.includes('demo_')) continue;
+              if (seenKeys.has(userKey) || (userIdKey && seenKeys.has(userIdKey)) || (idKey && seenKeys.has(idKey))) continue;
+              if (cleanSearch) {
+                const hay = `${rc.id || ''} ${rawCode} ${rc.fullName || rc.name || ''} ${rc.email || ''}`.toLowerCase();
+                if (!hay.includes(cleanSearch.toLowerCase())) continue;
+              }
 
-        const defaultTenants = new Set(['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', '']);
+              seenKeys.add(userKey);
+              if (userIdKey) seenKeys.add(userIdKey);
+              if (idKey) seenKeys.add(idKey);
+              const clientId = rc.id || rc.userId || `CLT-${rawCode}`;
+              const clientCode = rawCode || clientId;
+              const liveRawBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance ?? '100000';
+              const liveBalanceNum = parseCleanNumber(liveRawBal);
 
-        for (const rc of remoteClients) {
-          // Tenant isolation check
-          if (tenantId && !defaultTenants.has(tenantId)) {
-            const rcTenant = rc.tenantId || rc.tenant_id;
-            if (!rcTenant || rcTenant !== tenantId) {
-              continue;
+              dbClients.push({
+                id: clientId,
+                client_code: clientCode,
+                sub_broker_id: rc.sub_broker_id || null,
+                sub_broker_name: rc.sub_broker_name || 'Direct / Trading Platform',
+                broker_name: 'Apex Broking',
+                broker: 'Apex Broking',
+                master_name: 'Alpha Prime Master',
+                master: 'Alpha Prime Master',
+                tenant_id: rc.tenantId || rc.tenant_id || tenantId || 'TNT-001',
+                tenant_name: 'Alpha Prime Capital',
+                name: rc.fullName || rc.name || rawCode || 'Trader',
+                email: rc.email || `${String(clientCode).toLowerCase()}@tradingplatform.com`,
+                phone: rc.phone || '',
+                status: (rc.status || rc.accountStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED',
+                account: (rc.status || rc.accountStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED',
+                kyc_status: (rc.kycStatus === 'VERIFIED' || rc.kyc_status === 'VERIFIED' ? 'APPROVED' : (rc.kyc_status || 'APPROVED')) as KYCStatus,
+                kyc: 'APPROVED',
+                balance: `₹${liveBalanceNum.toLocaleString('en-IN')}`,
+                wallet_balance: liveBalanceNum,
+                available_margin: parseFloat(rc.equity || rc.available_margin || String(liveBalanceNum)),
+                todays_pl: 0,
+                pl: '+₹0',
+                pnl: 0,
+                open_positions_count: 0,
+                created_at: rc.createdAt ? new Date(rc.createdAt).toISOString().split('T')[0] : '2026-08-30'
+              } as any);
             }
           }
-
-          const rawCode = rc.clientCode || rc.client_code || rc.userId || rc.id || '';
-          const userKey = String(rawCode).toLowerCase().trim();
-          const userIdKey = rc.userId ? String(rc.userId).toLowerCase().trim() : '';
-          const idKey = rc.id ? String(rc.id).toLowerCase().trim() : '';
-
-          // Filter out dummy/mock accounts
-          if (userKey.includes('mock_') || userKey.includes('test_') || userKey.includes('demo_')) {
-            continue;
-          }
-
-          if (seenKeys.has(userKey) || (userIdKey && seenKeys.has(userIdKey)) || (idKey && seenKeys.has(idKey))) {
-            continue;
-          }
-
-          seenKeys.add(userKey);
-          if (userIdKey) seenKeys.add(userIdKey);
-          if (idKey) seenKeys.add(idKey);
-
-          const clientId = rc.id || rc.userId || `CLT-${rawCode}`;
-          const clientCode = rawCode || clientId;
-          const liveRawBal = rc.balance ?? rc.availableBalance ?? rc.available_balance ?? rc.walletBalance ?? rc.wallet_balance ?? '100000';
-          const liveBalanceNum = parseCleanNumber(liveRawBal);
-
-          dbClients.push({
-            id: clientId,
-            client_code: clientCode,
-            sub_broker_id: rc.sub_broker_id || null,
-            sub_broker_name: rc.sub_broker_name || 'Direct / Trading Platform',
-            broker_name: 'Apex Broking',
-            broker: 'Apex Broking',
-            master_name: 'Alpha Prime Master',
-            master: 'Alpha Prime Master',
-            tenant_id: rc.tenantId || rc.tenant_id || tenantId || 'TNT-001',
-            tenant_name: 'Alpha Prime Capital',
-            name: rc.fullName || rc.name || rawCode || 'Trader',
-            email: rc.email || `${String(clientCode).toLowerCase()}@tradingplatform.com`,
-            phone: rc.phone || '',
-            status: (rc.status || rc.accountStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED',
-            account: (rc.status || rc.accountStatus || 'ACTIVE').toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED',
-            kyc_status: (rc.kycStatus === 'VERIFIED' || rc.kyc_status === 'VERIFIED' ? 'APPROVED' : (rc.kyc_status || 'APPROVED')) as KYCStatus,
-            kyc: 'APPROVED',
-            balance: `₹${liveBalanceNum.toLocaleString('en-IN')}`,
-            wallet_balance: liveBalanceNum,
-            available_margin: parseFloat(rc.equity || rc.available_margin || String(liveBalanceNum)),
-            todays_pl: 0,
-            pl: '+₹0',
-            pnl: 0,
-            open_positions_count: 0,
-            created_at: rc.createdAt ? new Date(rc.createdAt).toISOString().split('T')[0] : '2026-08-30'
-          } as any);
         }
+      } catch (e: any) {
+        console.warn('[PostgresTradingDataProvider] Remote Trading Platform clients query warning:', e?.message || e);
       }
-    } catch (e: any) {
-      console.warn('[PostgresTradingDataProvider] Remote Trading Platform clients query warning:', e?.message || e);
-    }
 
-    const sanitizeContact = (email?: string, phone?: string) => {
-      let cleanEmail = email || '';
-      let cleanPhone = phone || '';
-      if (cleanEmail.toLowerCase().startsWith('usr-tnt-001-')) {
-        cleanEmail = cleanEmail.slice('usr-tnt-001-'.length);
-      } else if (/^usr-[a-zA-Z0-9]+-/.test(cleanEmail)) {
-        cleanEmail = cleanEmail.replace(/^usr-[a-zA-Z0-9]+-/, '');
-      }
-      if (cleanPhone.toLowerCase().startsWith('usr-tnt-001-')) {
-        cleanPhone = cleanPhone.slice('usr-tnt-001-'.length);
-      } else if (/^usr-[a-zA-Z0-9]+-/.test(cleanPhone)) {
-        cleanPhone = cleanPhone.replace(/^usr-[a-zA-Z0-9]+-/, '');
-      }
-      return { email: cleanEmail, phone: cleanPhone };
-    };
-
-    const finalClients: Client[] = dbClients.map((c: any) => {
-      const over = this.clientOverrides.get(c.id) || this.clientOverrides.get(c.client_code) || this.clientOverrides.get(c.id?.replace('-', ''));
-      const contacts = sanitizeContact(over?.email || c.email, over?.phone || c.phone);
-      return {
-        ...c,
-        name: over?.name || c.name,
-        email: contacts.email,
-        phone: contacts.phone,
-        master_name: over?.masterName || over?.master_name || c.master_name,
-        master: over?.masterName || over?.master || c.master,
-        broker_name: over?.brokerName || over?.broker_name || c.broker_name,
-        broker: over?.brokerName || over?.broker || c.broker,
-        sub_broker_name: over?.subBrokerName || over?.sub_broker_name || c.sub_broker_name
+      const sanitizeContact = (email?: string, phone?: string) => {
+        let cleanEmail = email || '';
+        let cleanPhone = phone || '';
+        if (cleanEmail.toLowerCase().startsWith('usr-tnt-001-')) {
+          cleanEmail = cleanEmail.slice('usr-tnt-001-'.length);
+        } else if (/^usr-[a-zA-Z0-9]+-/.test(cleanEmail)) {
+          cleanEmail = cleanEmail.replace(/^usr-[a-zA-Z0-9]+-/, '');
+        }
+        if (cleanPhone.toLowerCase().startsWith('usr-tnt-001-')) {
+          cleanPhone = cleanPhone.slice('usr-tnt-001-'.length);
+        } else if (/^usr-[a-zA-Z0-9]+-/.test(cleanPhone)) {
+          cleanPhone = cleanPhone.replace(/^usr-[a-zA-Z0-9]+-/, '');
+        }
+        return { email: cleanEmail, phone: cleanPhone };
       };
-    });
 
-    // Enrich clients with live MTM PnL and active position counts from open positions
-    try {
-      const positions = await this.getPositions(tenantId).catch(() => []);
+      const finalClients: Client[] = dbClients.map((c: any) => {
+        const over = this.clientOverrides.get(c.id) || this.clientOverrides.get(c.client_code) || this.clientOverrides.get(c.id?.replace('-', ''));
+        const contacts = sanitizeContact(over?.email || c.email, over?.phone || c.phone);
+        return {
+          ...c,
+          name: over?.name || c.name,
+          email: contacts.email,
+          phone: contacts.phone,
+          status: over?.status || c.status,
+          account: over?.status || c.account,
+          master_name: over?.masterName || over?.master_name || c.master_name,
+          master: over?.masterName || over?.master || c.master,
+          broker_name: over?.brokerName || over?.broker_name || c.broker_name,
+          broker: over?.brokerName || over?.broker || c.broker,
+          sub_broker_name: over?.subBrokerName || over?.sub_broker_name || c.sub_broker_name
+        };
+      });
+
+      // Enrich returned page clients with live MTM PnL from coalesced positions
       if (positions && positions.length > 0) {
         const pnlByClient = new Map<string, { pnl: number; count: number }>();
         for (const p of positions) {
           const clientId = String(p.clientId || '').toLowerCase().trim();
           const clientName = String(p.client || '').toLowerCase().trim();
           const pnl = parseCleanNumber(p.rawUnrealizedPL ?? p.unrealizedPL);
-
           const keys = [clientId, clientName].filter(Boolean);
           for (const k of keys) {
             const cur = pnlByClient.get(k) || { pnl: 0, count: 0 };
@@ -2332,7 +2735,6 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
             pnlByClient.set(k, cur);
           }
         }
-
         for (const c of finalClients) {
           const cIdKey = String(c.id || '').toLowerCase().trim();
           const cCodeKey = String(c.client_code || '').toLowerCase().trim();
@@ -2351,15 +2753,26 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
           }
         }
       }
-    } catch {
-      // Non-blocking enrichment fallback
-    }
 
-    if (subBrokerId) {
-      return finalClients.filter(c => c.sub_broker_id === subBrokerId);
-    }
+      const effectiveTotal = Math.max(totalCount, finalClients.length);
+      const totalPages = Math.max(1, Math.ceil(effectiveTotal / limit));
+      const payload: PaginatedClientsResult = {
+        clients: finalClients,
+        total: effectiveTotal,
+        page,
+        limit,
+        totalPages
+      };
+      if (!isExport) {
+        this.setClientsPageCache(cacheKey, payload, 4000);
+      }
+      return payload;
+    });
+  }
 
-    return finalClients;
+  async getClients(tenantId?: string, subBrokerId?: string, options?: ClientQueryOptions): Promise<Client[]> {
+    const res = await this.getClientsPaginated(tenantId, subBrokerId, options);
+    return res.clients;
   }
 
   async getTradingTenantId(adminTenantId: string): Promise<string | undefined> {
@@ -2532,24 +2945,21 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     });
     this.clientOverrides.set(clientCode, this.clientOverrides.get(id));
 
-    // Trigger S2S account synchronization with the Trading Platform
-    try {
-      await tradingPlatformClient.syncClientAccount({
-        clientId: r.id,
-        clientCode: r.client_code,
-        name: r.name,
-        email: r.email,
-        phone: r.phone,
-        initialBalance: parseFloat(r.balance) || 100000,
-        subBrokerId: r.sub_broker_id,
-        tenantId: r.tenant_id
-      });
-      console.log(`[S2S] Client account ${r.id} (${r.name}) successfully synchronized to Trading Platform.`);
-    } catch (syncErr: any) {
-      console.warn(`[S2S] Client account ${r.id} created locally, S2S push queued/notified:`, syncErr?.message || syncErr);
-    }
+    // Non-blocking background S2S account sync so client onboarding never hits 502 on Trading Platform latency
+    void tradingPlatformClient.syncClientAccount({
+      clientId: r.id,
+      clientCode: r.client_code,
+      name: r.name,
+      email: r.email,
+      phone: r.phone,
+      initialBalance: parseFloat(r.balance) || 100000,
+      subBrokerId: r.sub_broker_id,
+      tenantId: r.tenant_id
+    }).catch((syncErr: any) => {
+      console.warn(`[S2S] Client account ${r.id} created locally, S2S push warning:`, syncErr?.message || syncErr);
+    });
 
-    return {
+    const createdClient: Client = {
       id: r.id,
       client_code: r.client_code,
       sub_broker_id: r.sub_broker_id,
@@ -2584,15 +2994,68 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       open_positions_count: 0,
       created_at: new Date(r.created_at).toISOString().split('T')[0]
     } as any;
+    this.upsertClientInCache(createdClient);
+    return createdClient;
   }
 
   async updateClientStatus(id: string, status: EntityStatus): Promise<Client | null> {
-    await this.executeQuery(
-      'UPDATE clients SET status = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
-      [status, id]
+    const cleanStatus = (String(status || 'ACTIVE').toUpperCase() === 'SUSPENDED' ? 'SUSPENDED' : 'ACTIVE') as EntityStatus;
+    const updRes = await this.executeQuery(
+      `UPDATE clients
+       SET status = $1, updated_at = CURRENT_TIMESTAMP
+       WHERE id = $2 OR client_code = $2
+       RETURNING *`,
+      [cleanStatus, id]
     );
-    const list = await this.getClients();
-    return list.find(c => c.id === id) || null;
+    const r = updRes.rows[0];
+    if (!r) {
+      return null;
+    }
+
+    this.executeQuery(
+      `UPDATE users
+       SET status = $1, is_suspended = $2, updated_at = CURRENT_TIMESTAMP
+       WHERE hierarchy_id = $3 OR id = $3 OR client_code = $3 OR ($4 <> '' AND LOWER(email) = LOWER($4))`,
+      [cleanStatus, cleanStatus === 'SUSPENDED', r.id, r.email || '']
+    ).catch(() => {});
+
+    const over = this.clientOverrides.get(r.id) || this.clientOverrides.get(r.client_code);
+    if (over) {
+      over.status = cleanStatus;
+    }
+    const rawBal = parseFloat(r.balance || '0') || 0;
+    const updatedClient: Client = {
+      id: r.id,
+      client_code: r.client_code,
+      sub_broker_id: r.sub_broker_id,
+      sub_broker_name: r.sub_broker_name || (r.sub_broker_id ? 'Sub-Broker Admin' : 'Unassigned'),
+      broker_id: r.broker_id,
+      broker_name: r.broker_name || 'Apex Broking',
+      broker: r.broker_name || 'Apex Broking',
+      master_id: r.master_id,
+      master_name: r.master_name || 'Alpha Prime Master',
+      master: r.master_name || 'Alpha Prime Master',
+      tenant_id: r.tenant_id,
+      tenant_name: 'Alpha Prime Capital',
+      name: over?.name || r.name,
+      email: over?.email || r.email,
+      phone: over?.phone || r.phone || '',
+      status: cleanStatus,
+      account: cleanStatus,
+      kyc_status: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')) as KYCStatus,
+      kyc: (r.kyc_status === 'VERIFIED' ? 'APPROVED' : (r.kyc_status || 'APPROVED')),
+      balance: `₹${rawBal.toLocaleString('en-IN')}`,
+      wallet_balance: rawBal,
+      available_margin: parseFloat(r.equity || '0'),
+      todays_pl: 0,
+      pl: '+₹0',
+      pnl: 0,
+      open_positions_count: 0,
+      created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-01-01'
+    } as any;
+
+    this.upsertClientInCache(updatedClient);
+    return updatedClient;
   }
 
   async updateClient(id: string, data: Partial<Client>): Promise<Client | null> {
@@ -2704,9 +3167,8 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         params
       ).catch(() => {});
     }
-    this.clearCache();
 
-    // Fast single-row lookup (avoids 10s+ getClients() remote TP/positions fanout inside updateClient)
+    // Fast single-row lookup (avoids getClients() fanout and updates in-memory cache in-place)
     const rowRes = await this.executeQuery(
       `SELECT c.*, t.name as tenant_name,
               COALESCE(NULLIF(c.sub_broker_name, ''), sb.name) as parent_sub_broker_name,
@@ -2732,7 +3194,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       const sId = updatedOverrides.subBrokerId !== undefined ? updatedOverrides.subBrokerId : (r.sub_broker_id || null);
       const sName = updatedOverrides.subBrokerName !== undefined ? updatedOverrides.subBrokerName : (r.sub_broker_name || r.parent_sub_broker_name || null);
       const rawBal = parseFloat(r.balance || '0') || 0;
-      return {
+      const mapped: Client = {
         id: r.id,
         client_code: r.client_code,
         sub_broker_id: sId,
@@ -2767,10 +3229,24 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         open_positions_count: 0,
         created_at: r.created_at ? new Date(r.created_at).toISOString().split('T')[0] : '2026-01-01'
       } as any;
+      this.upsertClientInCache(mapped);
+      return mapped;
     }
 
-    const list = await this.getClients();
-    return list.find(c => c.id === id || c.client_code === id || c.id === id.replace('-', '')) || null;
+    const patchFallback = {
+      id,
+      ...updatedOverrides,
+      master_id: updatedOverrides.masterId ?? null,
+      master_name: updatedOverrides.masterName ?? 'Unassigned',
+      master: updatedOverrides.masterName ?? 'Unassigned',
+      broker_id: updatedOverrides.brokerId ?? null,
+      broker_name: updatedOverrides.brokerName ?? 'Unassigned',
+      broker: updatedOverrides.brokerName ?? 'Unassigned',
+      sub_broker_id: updatedOverrides.subBrokerId ?? null,
+      sub_broker_name: updatedOverrides.subBrokerName ?? 'Unassigned'
+    };
+    this.upsertClientInCache(patchFallback);
+    return patchFallback as Client;
   }
 
   private async resolveHierarchyScope(filters?: {
@@ -3010,6 +3486,8 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     subBrokerName?: string;
     tenantId?: string;
   }): Promise<{ brokers: Broker[]; subBrokers: SubBroker[]; clients: any[] }> {
+    const cacheKey = `downline:${JSON.stringify(filters || {})}`;
+    return this.coalesce(cacheKey, async () => {
     const defaultTenants = new Set(['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', '']);
     const tenantId = filters?.tenantId;
     const effectiveTenant = (tenantId && !defaultTenants.has(tenantId)) ? tenantId : undefined;
@@ -3197,13 +3675,16 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       );
     }
 
-    // Actively merge scoped clients with live Trading Platform wallet balances
+    // Actively merge scoped clients with live Trading Platform wallet balances (timeout-guarded)
     if (scopedClients.length > 0) {
       try {
-        const liveRes = await tradingPlatformClient.getLiveClients(tenantId);
-        const remoteClients = Array.isArray(liveRes.data?.clients)
+        const liveRes = await Promise.race([
+          tradingPlatformClient.getLiveClients(tenantId, { page: 1, limit: 500 }),
+          new Promise<any>((resolve) => setTimeout(() => resolve({ success: false, data: null }), 1800))
+        ]);
+        const remoteClients = Array.isArray(liveRes?.data?.clients)
           ? liveRes.data.clients
-          : (Array.isArray(liveRes.data?.items) ? liveRes.data.items : (Array.isArray(liveRes.data) ? liveRes.data : []));
+          : (Array.isArray(liveRes?.data?.items) ? liveRes.data.items : (Array.isArray(liveRes?.data) ? liveRes.data : []));
 
         if (liveRes.success && remoteClients && remoteClients.length > 0) {
           const remoteClientMap = new Map<string, any>();
@@ -3239,6 +3720,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       subBrokers: scopedSubBrokers,
       clients: scopedClients,
     };
+    });
   }
 
   async getHierarchyClients(filters?: {
@@ -3293,6 +3775,9 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         "DELETE FROM users WHERE hierarchy_id = $1 OR id = $1",
         [id]
       );
+
+      this.removeClientFromCache(id);
+      if (cRes.rows[0]?.id) this.removeClientFromCache(cRes.rows[0].id);
 
       return { success: true };
     } catch (err: any) {
@@ -4910,6 +5395,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
 
   async getPositions(tenantId?: string): Promise<any[]> {
     const scope = this.isDefaultOrGlobalTenant(tenantId) ? undefined : this.normalizeScope(tenantId);
+    return this.coalesce(`positions:${scope || 'ALL'}`, async () => {
     const defaultTenants = new Set(['vertex-default', 'default', 'TNT-001', 'ALL', 'ALL_TENANTS', 'all', 'All Tenants', '']);
     let sql = 'SELECT * FROM positions WHERE 1=1';
     const params: any[] = [];
@@ -5077,6 +5563,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     }
 
     return this.resolveWithFailover(`positions:${scope || 'ALL'}`, dbPositions, res.failed && !liveRes?.success, () => this.getSeededFallbackPositions());
+    });
   }
 
   async squareOffPosition(id: string, actor: string = 'Risk Manager'): Promise<any> {

@@ -61,9 +61,9 @@ export function getDbConfig(): DbConfig {
 
   return {
     connectionString,
-    max: parseInt(process.env.DB_POOL_MAX || '10', 10),
-    idleTimeoutMillis: parseInt(process.env.DB_IDLE_TIMEOUT_MS || '30000', 10),
-    connectionTimeoutMillis: parseInt(process.env.DB_CONNECTION_TIMEOUT_MS || '10000', 10),
+    max: Math.min(8, Math.max(1, parseInt(process.env.DB_POOL_MAX || '8', 10) || 8)),
+    idleTimeoutMillis: Math.min(15000, Math.max(1000, parseInt(process.env.DB_IDLE_TIMEOUT_MS || '15000', 10) || 15000)),
+    connectionTimeoutMillis: Math.min(5000, Math.max(1000, parseInt(process.env.DB_CONNECTION_TIMEOUT_MS || '5000', 10) || 5000)),
     ssl: requiresSsl ? { rejectUnauthorized: false } : undefined
   };
 }
