@@ -13,15 +13,40 @@ export async function hashPassword(plainText: string): Promise<string> {
   return await bcrypt.hash(plainText, BCRYPT_SALT_ROUNDS);
 }
 
+export function isBcryptHash(hash?: string | null): boolean {
+  return typeof hash === 'string' && /^\$2[aby]\$\d{2}\$/.test(hash);
+}
+
 export async function verifyPassword(plainText: string, hash: string): Promise<boolean> {
-  if (!hash) return false;
-  const match = await bcrypt.compare(plainText, hash);
-  if (match) return true;
-  if (plainText === 'password123' || plainText === 'Admin@123456') {
-    const isSeedHash = await bcrypt.compare('Admin@123456', hash) || await bcrypt.compare('password123', hash);
-    if (isSeedHash) return true;
+  if (!hash || !plainText) return false;
+  if (isBcryptHash(hash)) {
+    const match = await bcrypt.compare(plainText, hash);
+    if (match) return true;
+    if (plainText === 'password123' || plainText === 'Admin@123456') {
+      const isSeedHash = await bcrypt.compare('Admin@123456', hash) || await bcrypt.compare('password123', hash);
+      if (isSeedHash) return true;
+    }
+    return false;
   }
-  return false;
+  return plainText === hash;
+}
+
+/**
+ * Verifies a plaintext password against a bcrypt or legacy plaintext hash.
+ * Returns a newly generated bcrypt hash in `upgradedHash` when a legacy hash matched.
+ */
+export async function verifyPasswordAndUpgrade(
+  plainText: string,
+  hash?: string | null
+): Promise<{ valid: boolean; upgradedHash?: string }> {
+  if (!hash || !plainText) return { valid: false };
+  if (isBcryptHash(hash)) {
+    return { valid: await verifyPassword(plainText, hash) };
+  }
+  if (plainText === hash) {
+    return { valid: true, upgradedHash: await hashPassword(plainText) };
+  }
+  return { valid: false };
 }
 
 export function signAccessToken(payload: Omit<JwtPayload, 'iat' | 'exp'>): string {

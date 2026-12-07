@@ -499,12 +499,32 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       `ALTER TABLE clients ADD COLUMN IF NOT EXISTS balance NUMERIC(16, 2) DEFAULT 0.00`,
       `ALTER TABLE clients ADD COLUMN IF NOT EXISTS equity NUMERIC(16, 2) DEFAULT 0.00`,
       `ALTER TABLE clients ADD COLUMN IF NOT EXISTS margin_used NUMERIC(16, 2) DEFAULT 0.00`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS phone VARCHAR(64)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS hierarchy_level VARCHAR(32) DEFAULT 'PLATFORM'`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS hierarchy_id VARCHAR(64)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS tenant_id VARCHAR(64)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS status VARCHAR(32) DEFAULT 'ACTIVE'`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS is_suspended BOOLEAN DEFAULT false`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS client_code VARCHAR(64)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`,
+      `ALTER TABLE users ADD COLUMN IF NOT EXISTS commission_share NUMERIC(8, 2) DEFAULT 0.00`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_name VARCHAR(255)`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_id VARCHAR(64)`,
       `ALTER TABLE users ADD COLUMN IF NOT EXISTS sub_broker_name VARCHAR(255)`,
+      `ALTER TABLE masters ADD COLUMN IF NOT EXISTS code VARCHAR(64)`,
+      `ALTER TABLE masters ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`,
+      `ALTER TABLE brokers ADD COLUMN IF NOT EXISTS code VARCHAR(64)`,
+      `ALTER TABLE brokers ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`,
+      `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS code VARCHAR(64)`,
+      `ALTER TABLE sub_brokers ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`,
+      `ALTER TABLE clients ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`,
+      `ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check`,
+      `ALTER TABLE clients ALTER COLUMN sub_broker_id DROP NOT NULL`,
+      `DO $$ DECLARE c RECORD; BEGIN FOR c IN SELECT conname FROM pg_constraint WHERE conrelid = 'users'::regclass AND contype = 'c' AND pg_get_constraintdef(oid) ILIKE '%role%' LOOP EXECUTE 'ALTER TABLE users DROP CONSTRAINT IF EXISTS ' || quote_ident(c.conname); END LOOP; END $$`,
       // Compliance & Funds
       `ALTER TABLE kyc_records ADD COLUMN IF NOT EXISTS document_type VARCHAR(64) DEFAULT 'PAN_CARD'`,
       `ALTER TABLE kyc_records ADD COLUMN IF NOT EXISTS submitted_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP`,
@@ -1424,21 +1444,215 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     return list;
   }
 
+  private buildConflictError(message: string): Error & { statusCode: number; code: string } {
+    const err: any = new Error(message);
+    err.statusCode = 409;
+    err.code = 'EMAIL_EXISTS';
+    return err;
+  }
+
+  private normalizeEmail(email?: string | null, fallback = ''): string {
+    const cleaned = String(email || '').trim().toLowerCase();
+    return cleaned || fallback;
+  }
+
+  private async ensureValidTenantId(preferred?: string | null): Promise<string> {
+    const candidate = String(preferred || '').trim();
+    if (candidate) {
+      try {
+        const hit = await this.executeQuery('SELECT id FROM tenants WHERE id = $1 LIMIT 1', [candidate]);
+        if (hit.rows.length > 0) return hit.rows[0].id;
+      } catch {}
+    }
+    try {
+      const existing = await this.executeQuery(
+        `SELECT id FROM tenants
+         WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE'
+         ORDER BY CASE WHEN id = 'TNT-001' THEN 0 WHEN id = 'vertex-default' THEN 1 ELSE 2 END, created_at ASC
+         LIMIT 1`
+      );
+      if (existing.rows.length > 0) return existing.rows[0].id;
+    } catch {}
+
+    await this.executeQuery(
+      `INSERT INTO tenants (id, name, code, subdomain, plan, status)
+       VALUES ('TNT-001', 'Default Enterprise Tenant', 'TNT-001', 'tnt-001', 'ENTERPRISE', 'ACTIVE')
+       ON CONFLICT (id) DO NOTHING`
+    ).catch(() => {});
+    return 'TNT-001';
+  }
+
+  private async ensureValidMasterRef(
+    preferredMasterId?: string | null,
+    preferredMasterName?: string | null,
+    tenantId?: string
+  ): Promise<{ masterId: string; masterName: string; tenantId: string }> {
+    const cleanTenantId = await this.ensureValidTenantId(tenantId);
+    const idOrName = String(preferredMasterId || '').trim();
+    const nameHint = String(preferredMasterName || '').trim();
+    if (idOrName || nameHint) {
+      const res = await this.executeQuery(
+        `SELECT id, tenant_id, name FROM masters
+         WHERE id = $1 OR LOWER(id) = LOWER($1) OR LOWER(name) = LOWER($1)
+            OR ($2::text <> '' AND (LOWER(name) = LOWER($2) OR LOWER(id) = LOWER($2)))
+         LIMIT 1`,
+        [idOrName, nameHint]
+      ).catch(() => ({ rows: [] as any[] }));
+      if (res.rows.length > 0) {
+        return {
+          masterId: res.rows[0].id,
+          masterName: res.rows[0].name,
+          tenantId: res.rows[0].tenant_id || cleanTenantId
+        };
+      }
+    }
+
+    const fallback = await this.executeQuery(
+      `SELECT id, tenant_id, name FROM masters
+       ORDER BY CASE WHEN id = 'MST-001' THEN 0 ELSE 1 END, created_at ASC
+       LIMIT 1`
+    ).catch(() => ({ rows: [] as any[] }));
+    if (fallback.rows.length > 0) {
+      return {
+        masterId: fallback.rows[0].id,
+        masterName: fallback.rows[0].name,
+        tenantId: fallback.rows[0].tenant_id || cleanTenantId
+      };
+    }
+
+    const seedMasterId = idOrName || 'MST-001';
+    const seedMasterName = nameHint || 'Alpha Prime Master';
+    await this.executeQuery(
+      `INSERT INTO masters (id, tenant_id, name, company, code, referral_code, email, phone, status)
+       VALUES ($1, $2, $3, $4, $1, $1, $5, '+91 98000 00001', 'ACTIVE')
+       ON CONFLICT (id) DO NOTHING`,
+      [seedMasterId, cleanTenantId, seedMasterName, seedMasterName, `${seedMasterId.toLowerCase()}@tradematrix.io`]
+    ).catch(() => {});
+    return { masterId: seedMasterId, masterName: seedMasterName, tenantId: cleanTenantId };
+  }
+
+  private async ensureValidBrokerRef(
+    preferredBrokerId?: string | null,
+    preferredBrokerName?: string | null,
+    tenantId?: string
+  ): Promise<{ brokerId: string; brokerName: string; masterId: string; masterName: string; tenantId: string }> {
+    const cleanTenantId = await this.ensureValidTenantId(tenantId);
+    const idOrName = String(preferredBrokerId || '').trim();
+    const nameHint = String(preferredBrokerName || '').trim();
+    if (idOrName || nameHint) {
+      const res = await this.executeQuery(
+        `SELECT b.id, b.tenant_id, b.name, b.master_id, COALESCE(b.master_name, m.name) as master_name
+         FROM brokers b
+         LEFT JOIN masters m ON b.master_id = m.id
+         WHERE b.id = $1 OR LOWER(b.id) = LOWER($1) OR LOWER(b.name) = LOWER($1)
+            OR ($2::text <> '' AND (LOWER(b.name) = LOWER($2) OR LOWER(b.id) = LOWER($2)))
+         LIMIT 1`,
+        [idOrName, nameHint]
+      ).catch(() => ({ rows: [] as any[] }));
+      if (res.rows.length > 0) {
+        return {
+          brokerId: res.rows[0].id,
+          brokerName: res.rows[0].name,
+          masterId: res.rows[0].master_id || 'MST-001',
+          masterName: res.rows[0].master_name || 'Alpha Prime Master',
+          tenantId: res.rows[0].tenant_id || cleanTenantId
+        };
+      }
+    }
+
+    const fallback = await this.executeQuery(
+      `SELECT b.id, b.tenant_id, b.name, b.master_id, COALESCE(b.master_name, m.name) as master_name
+       FROM brokers b
+       LEFT JOIN masters m ON b.master_id = m.id
+       ORDER BY CASE WHEN b.id = 'BRK-001' THEN 0 ELSE 1 END, b.created_at ASC
+       LIMIT 1`
+    ).catch(() => ({ rows: [] as any[] }));
+    if (fallback.rows.length > 0) {
+      return {
+        brokerId: fallback.rows[0].id,
+        brokerName: fallback.rows[0].name,
+        masterId: fallback.rows[0].master_id || 'MST-001',
+        masterName: fallback.rows[0].master_name || 'Alpha Prime Master',
+        tenantId: fallback.rows[0].tenant_id || cleanTenantId
+      };
+    }
+
+    const masterRef = await this.ensureValidMasterRef(null, null, cleanTenantId);
+    const seedBrokerId = idOrName || 'BRK-001';
+    const seedBrokerName = nameHint || 'Apex Broking';
+    await this.executeQuery(
+      `INSERT INTO brokers (id, tenant_id, master_id, master_name, name, company, code, referral_code, email, phone, status)
+       VALUES ($1, $2, $3, $4, $5, $5, $1, $1, $6, '+91 98111 00001', 'ACTIVE')
+       ON CONFLICT (id) DO NOTHING`,
+      [seedBrokerId, masterRef.tenantId, masterRef.masterId, masterRef.masterName, seedBrokerName, `${seedBrokerId.toLowerCase()}@tradematrix.io`]
+    ).catch(() => {});
+    return {
+      brokerId: seedBrokerId,
+      brokerName: seedBrokerName,
+      masterId: masterRef.masterId,
+      masterName: masterRef.masterName,
+      tenantId: masterRef.tenantId
+    };
+  }
+
+  private async ensureEmailAvailable(
+    email: string,
+    entityTable: 'masters' | 'brokers' | 'sub_brokers' | 'clients',
+    currentId?: string,
+    allowExistingSync = false
+  ): Promise<void> {
+    if (!email || allowExistingSync) return;
+    const entityHit = await this.executeQuery(
+      `SELECT id FROM ${entityTable} WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+      [email]
+    ).catch(() => ({ rows: [] as any[] }));
+    if (entityHit.rows.length > 0 && entityHit.rows[0].id !== currentId) {
+      throw this.buildConflictError(`An account with email ${email} already exists.`);
+    }
+    const userHit = await this.executeQuery(
+      `SELECT id, hierarchy_id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1`,
+      [email]
+    ).catch(() => ({ rows: [] as any[] }));
+    if (
+      userHit.rows.length > 0 &&
+      userHit.rows[0].id !== currentId &&
+      userHit.rows[0].hierarchy_id !== currentId
+    ) {
+      throw this.buildConflictError(`An account with email ${email} already exists.`);
+    }
+  }
+
   async createMaster(data: Partial<Master>): Promise<Master> {
-    const id = data.id || `MST-${Date.now().toString().slice(-4)}`;
-    const tenantId = data.tenant_id || 'TNT-001';
+    const hasExplicitId = Boolean(data.id);
+    const id = data.id || `MST-${Date.now().toString().slice(-5)}${Math.floor(Math.random() * 90 + 10)}`;
+    const tenantId = await this.ensureValidTenantId(data.tenant_id);
     const company = (data as any).company || (data as any).companyName || data.name || 'Master Corp';
+    const email = this.normalizeEmail(data.email, `${id.toLowerCase()}@tradematrix.io`);
+    await this.ensureEmailAvailable(email, 'masters', id, hasExplicitId && Boolean((data as any).allowUpsertByEmail));
+
     const todayStr = new Date().toISOString().split('T')[0];
     const referralCode = (data as any).referralCode || (data as any).referral_code || generateReferralCode('MST');
+    const passwordHash = (data as any).passwordHash || (data as any).password_hash || null;
+    const commissionShareRaw = Number((data as any).commission_share ?? (data as any).commissionShare ?? 40);
+    const commissionShare = Number.isFinite(commissionShareRaw) ? commissionShareRaw : 40;
 
     let r: any = null;
     try {
       const res = await this.executeQuery(`
         INSERT INTO masters (
           id, tenant_id, name, company, code, referral_code, email, phone, status,
-          brokers_count, clients_count, turnover, commission, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
-        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, company = EXCLUDED.company, referral_code = COALESCE(masters.referral_code, EXCLUDED.referral_code), updated_at = CURRENT_TIMESTAMP
+          brokers_count, clients_count, turnover, commission, commission_share, password_hash, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          company = EXCLUDED.company,
+          email = EXCLUDED.email,
+          phone = EXCLUDED.phone,
+          status = EXCLUDED.status,
+          commission_share = COALESCE(EXCLUDED.commission_share, masters.commission_share),
+          password_hash = COALESCE(EXCLUDED.password_hash, masters.password_hash),
+          referral_code = COALESCE(masters.referral_code, EXCLUDED.referral_code),
+          updated_at = CURRENT_TIMESTAMP
         RETURNING *
       `, [
         id,
@@ -1447,17 +1661,22 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         company,
         data.code || referralCode,
         referralCode,
-        data.email || 'master@tradematrix.io',
+        email,
         data.phone || '+91 98000 00000',
         data.status || 'ACTIVE',
         data.brokers_count || 0,
         data.clients_count || 0,
         data.turnover || '₹0',
-        data.commission_earned || (data as any).commissionShare || data.commission || '₹0'
+        data.commission_earned || (data as any).commissionShare || data.commission || '₹0',
+        commissionShare,
+        passwordHash
       ]);
       r = res.rows[0];
-    } catch (err) {
-      console.warn('[PostgresTradingDataProvider] Master DB insert warning, caching in memory:', err);
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        throw this.buildConflictError(`A Master or user account with email ${email} already exists.`);
+      }
+      throw err;
     }
 
     const finalReferralCode = r?.referral_code || referralCode;
@@ -1470,7 +1689,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       code: r?.code || data.code || finalReferralCode,
       referralCode: finalReferralCode,
       referral_code: finalReferralCode,
-      email: r?.email || data.email || 'master@tradematrix.io',
+      email: r?.email || email,
       phone: r?.phone || data.phone || '+91 98000 00000',
       status: (r?.status || data.status || 'ACTIVE') as 'ACTIVE' | 'SUSPENDED',
       brokers_count: r?.brokers_count || data.brokers_count || 0,
@@ -1724,52 +1943,52 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   async createBroker(data: Partial<Broker>): Promise<Broker> {
-    const id = data.id || `BRK-${Date.now().toString().slice(-4)}`;
+    const hasExplicitId = Boolean(data.id);
+    const id = data.id || `BRK-${Date.now().toString().slice(-5)}${Math.floor(Math.random() * 90 + 10)}`;
     let masterId = data.master_id || (data as any).masterId || 'MST-001';
     let tenantId = data.tenant_id;
     let masterName = data.master_name || (data as any).masterName || (data as any).parentMaster || (data as any).master;
 
-    // Check newly created masters in memory
     if (this.createdMastersMap.has(masterId)) {
       const cm = this.createdMastersMap.get(masterId)!;
       masterId = cm.id;
       masterName = cm.name;
       tenantId = tenantId || cm.tenant_id;
-    } else {
-      for (const cm of this.createdMastersMap.values()) {
-        if (cm.name.toLowerCase() === String(masterId).toLowerCase() || cm.name.toLowerCase() === String(masterName).toLowerCase()) {
-          masterId = cm.id;
-          masterName = cm.name;
-          tenantId = tenantId || cm.tenant_id;
-          break;
-        }
-      }
     }
 
-    // Verify master parent relationship in DB
-    try {
-      const masterRes = await this.executeQuery('SELECT tenant_id, id, name FROM masters WHERE id = $1 OR LOWER(name) = LOWER($1)', [masterId]);
-      if (masterRes.rows.length > 0) {
-        tenantId = tenantId || masterRes.rows[0].tenant_id;
-        masterId = masterRes.rows[0].id;
-        masterName = masterName || masterRes.rows[0].name;
-      }
-    } catch {}
+    const resolvedMaster = await this.ensureValidMasterRef(masterId, masterName, tenantId);
+    masterId = resolvedMaster.masterId;
+    masterName = masterName || resolvedMaster.masterName;
+    tenantId = await this.ensureValidTenantId(tenantId || resolvedMaster.tenantId);
 
-    tenantId = tenantId || 'TNT-001';
-    masterName = masterName || 'Master Admin';
+    const email = this.normalizeEmail(data.email, `${id.toLowerCase()}@tradematrix.io`);
+    await this.ensureEmailAvailable(email, 'brokers', id, hasExplicitId && Boolean((data as any).allowUpsertByEmail));
+
     const company = (data as any).company || (data as any).companyName || data.name || 'Brokerage Services';
     const todayStr = new Date().toISOString().split('T')[0];
     const referralCode = (data as any).referralCode || (data as any).referral_code || generateReferralCode('BRK');
+    const passwordHash = (data as any).passwordHash || (data as any).password_hash || null;
+    const commissionShareRaw = Number((data as any).commission_share ?? (data as any).commissionShare ?? 40);
+    const commissionShare = Number.isFinite(commissionShareRaw) ? commissionShareRaw : 40;
 
     let r: any = null;
     try {
       const res = await this.executeQuery(`
         INSERT INTO brokers (
           id, tenant_id, master_id, master_name, name, company, code, referral_code, email, phone, status,
-          sub_brokers_count, clients_count, turnover, commission, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP)
-        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, master_id = EXCLUDED.master_id, master_name = EXCLUDED.master_name, referral_code = COALESCE(brokers.referral_code, EXCLUDED.referral_code), updated_at = CURRENT_TIMESTAMP
+          sub_brokers_count, clients_count, turnover, commission, commission_share, password_hash, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          master_id = EXCLUDED.master_id,
+          master_name = EXCLUDED.master_name,
+          email = EXCLUDED.email,
+          phone = EXCLUDED.phone,
+          status = EXCLUDED.status,
+          commission_share = COALESCE(EXCLUDED.commission_share, brokers.commission_share),
+          password_hash = COALESCE(EXCLUDED.password_hash, brokers.password_hash),
+          referral_code = COALESCE(brokers.referral_code, EXCLUDED.referral_code),
+          updated_at = CURRENT_TIMESTAMP
         RETURNING *
       `, [
         id,
@@ -1780,13 +1999,15 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         company,
         data.code || referralCode,
         referralCode,
-        data.email || 'broker@tradematrix.io',
+        email,
         data.phone || '+91 98111 00000',
         data.status || 'ACTIVE',
         data.sub_brokers_count || 0,
         data.clients_count || 0,
         data.turnover || '₹0',
-        data.commission_earned || (data as any).commissionShare || data.commission || '₹0'
+        data.commission_earned || (data as any).commissionShare || data.commission || '₹0',
+        commissionShare,
+        passwordHash
       ]);
       r = res.rows[0];
 
@@ -1794,8 +2015,11 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         'UPDATE masters SET brokers_count = brokers_count + 1 WHERE id = $1',
         [masterId]
       ).catch(() => {});
-    } catch (dbErr) {
-      console.warn('[PostgresTradingDataProvider] Broker DB insert warning, caching in memory:', dbErr);
+    } catch (dbErr: any) {
+      if (dbErr?.code === '23505') {
+        throw this.buildConflictError(`A Broker or user account with email ${email} already exists.`);
+      }
+      throw dbErr;
     }
 
     const finalReferralCode = r?.referral_code || referralCode;
@@ -2120,66 +2344,71 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   async createSubBroker(data: Partial<SubBroker>): Promise<SubBroker> {
-    const id = data.id || `SBRK-${Date.now().toString().slice(-4)}`;
+    const hasExplicitId = Boolean(data.id);
+    const id = data.id || `SBRK-${Date.now().toString().slice(-5)}${Math.floor(Math.random() * 90 + 10)}`;
     let brokerId = data.broker_id || (data as any).brokerId || 'BRK-001';
     let tenantId = data.tenant_id;
     let brokerName = data.broker_name || (data as any).brokerName || (data as any).parentBroker;
 
-    // Check newly created brokers in memory
     if (this.createdBrokersMap.has(brokerId)) {
       const cb = this.createdBrokersMap.get(brokerId)!;
       brokerId = cb.id;
       brokerName = cb.name;
       tenantId = tenantId || cb.tenant_id;
-    } else {
-      for (const cb of this.createdBrokersMap.values()) {
-        if (cb.name.toLowerCase() === String(brokerId).toLowerCase() || cb.name.toLowerCase() === String(brokerName).toLowerCase()) {
-          brokerId = cb.id;
-          brokerName = cb.name;
-          tenantId = tenantId || cb.tenant_id;
-          break;
-        }
-      }
     }
 
-    // Verify parent broker in DB
-    try {
-      const brokerRes = await this.executeQuery('SELECT tenant_id, id, name FROM brokers WHERE id = $1 OR LOWER(name) = LOWER($1)', [brokerId]);
-      if (brokerRes.rows.length > 0) {
-        tenantId = tenantId || brokerRes.rows[0].tenant_id;
-        brokerId = brokerRes.rows[0].id;
-        brokerName = brokerName || brokerRes.rows[0].name;
-      }
-    } catch {}
+    const resolvedBroker = await this.ensureValidBrokerRef(brokerId, brokerName, tenantId);
+    brokerId = resolvedBroker.brokerId;
+    brokerName = brokerName || resolvedBroker.brokerName;
+    const masterId = (data as any).master_id || (data as any).masterId || resolvedBroker.masterId;
+    tenantId = await this.ensureValidTenantId(tenantId || resolvedBroker.tenantId);
 
-    tenantId = tenantId || 'TNT-001';
-    brokerName = brokerName || 'Broker Admin';
+    const email = this.normalizeEmail(data.email, `${id.toLowerCase()}@tradematrix.io`);
+    await this.ensureEmailAvailable(email, 'sub_brokers', id, hasExplicitId && Boolean((data as any).allowUpsertByEmail));
+
     const todayStr = new Date().toISOString().split('T')[0];
     const referralCode = (data as any).referralCode || (data as any).referral_code || generateReferralCode('SUB');
+    const passwordHash = (data as any).passwordHash || (data as any).password_hash || null;
+    const commissionShareRaw = Number((data as any).commission_share ?? (data as any).commissionShare ?? 20);
+    const commissionShare = Number.isFinite(commissionShareRaw) ? commissionShareRaw : 20;
 
     let r: any = null;
     try {
       const res = await this.executeQuery(`
         INSERT INTO sub_brokers (
-          id, tenant_id, broker_id, broker_name, name, code, referral_code, email, phone, status,
-          clients_count, turnover, commission, created_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP)
-        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, broker_id = EXCLUDED.broker_id, broker_name = EXCLUDED.broker_name, referral_code = COALESCE(sub_brokers.referral_code, EXCLUDED.referral_code), updated_at = CURRENT_TIMESTAMP
+          id, tenant_id, broker_id, broker_name, master_id, name, code, referral_code, email, phone, status,
+          clients_count, turnover, commission, commission_share, password_hash, created_at
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          broker_id = EXCLUDED.broker_id,
+          broker_name = EXCLUDED.broker_name,
+          master_id = COALESCE(EXCLUDED.master_id, sub_brokers.master_id),
+          email = EXCLUDED.email,
+          phone = EXCLUDED.phone,
+          status = EXCLUDED.status,
+          commission_share = COALESCE(EXCLUDED.commission_share, sub_brokers.commission_share),
+          password_hash = COALESCE(EXCLUDED.password_hash, sub_brokers.password_hash),
+          referral_code = COALESCE(sub_brokers.referral_code, EXCLUDED.referral_code),
+          updated_at = CURRENT_TIMESTAMP
         RETURNING *
       `, [
         id,
         tenantId,
         brokerId,
         brokerName,
+        masterId,
         data.name || 'New Sub-Broker',
         data.code || referralCode,
         referralCode,
-        data.email || 'subbroker@tradematrix.io',
+        email,
         data.phone || '+91 98222 00000',
         data.status || 'ACTIVE',
         data.clients_count || 0,
         data.turnover || '₹0',
-        data.commission_earned || (data as any).commissionShare || data.commission || '₹0'
+        data.commission_earned || (data as any).commissionShare || data.commission || '₹0',
+        commissionShare,
+        passwordHash
       ]);
       r = res.rows[0];
 
@@ -2187,8 +2416,11 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
         'UPDATE brokers SET sub_brokers_count = sub_brokers_count + 1 WHERE id = $1',
         [brokerId]
       ).catch(() => {});
-    } catch (dbErr) {
-      console.warn('[PostgresTradingDataProvider] Sub-Broker DB insert warning, caching in memory:', dbErr);
+    } catch (dbErr: any) {
+      if (dbErr?.code === '23505') {
+        throw this.buildConflictError(`A Sub-Broker or user account with email ${email} already exists.`);
+      }
+      throw dbErr;
     }
 
     const finalReferralCode = r?.referral_code || referralCode;
@@ -2803,7 +3035,7 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
   }
 
   async createClient(data: Partial<Client>): Promise<Client> {
-    const id = data.id || `CLT-${Date.now().toString().slice(-4)}`;
+    const id = data.id || `CLT-${Date.now().toString().slice(-5)}${Math.floor(Math.random() * 90 + 10)}`;
     let subBrokerId: string | null = data.sub_broker_id === 'UNASSIGNED' || data.sub_broker_id === undefined
       ? ((data as any).subBrokerId === 'UNASSIGNED' || (data as any).subBrokerId === undefined ? null : (data as any).subBrokerId)
       : data.sub_broker_id;
@@ -2873,13 +3105,18 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
       }
     }
 
-    // Set clean hierarchy defaults
-    tenantId = tenantId || 'TNT-001';
+    // Set clean hierarchy defaults with guaranteed tenant FK
+    tenantId = await this.ensureValidTenantId(tenantId);
     subBrokerName = subBrokerName || (subBrokerId ? 'Sub-Broker Admin' : 'Unassigned');
     brokerName = brokerName || 'Apex Broking';
     masterName = masterName || 'Alpha Prime Master';
 
-    const clientCode = data.client_code || `CLT${id.replace(/[^0-9]/g, '').slice(-3) || '999'}`;
+    const email = this.normalizeEmail(data.email, `${id.toLowerCase()}@tradematrix.io`);
+    await this.ensureEmailAvailable(email, 'clients', id, Boolean(data.id) && Boolean((data as any).allowUpsertByEmail));
+
+    const clientCode = data.client_code || `CLT${Date.now().toString().slice(-6)}${Math.floor(Math.random() * 90 + 10)}`;
+    const referralCode = (data as any).referralCode || (data as any).referral_code || clientCode;
+    const passwordHash = (data as any).passwordHash || (data as any).password_hash || null;
 
     const initialBalance = data.wallet_balance !== undefined
       ? parseFloat(String(data.wallet_balance))
@@ -2894,39 +3131,56 @@ export class PostgresTradingDataProvider implements ITradingDataProvider {
     const resolvedStatus = (data.status || (data as any).account || 'ACTIVE').toString().toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'SUSPENDED';
     const resolvedKycStatus = (data.kyc_status || (data as any).kyc || 'APPROVED').toString().toUpperCase() === 'PENDING' ? 'PENDING' : 'APPROVED';
 
-    const res = await this.executeQuery(`
-      INSERT INTO clients (
-        id, tenant_id, sub_broker_id, sub_broker_name, broker_id, broker_name, master_id, master_name,
-        client_code, name, email, phone, status, kyc_status, balance, equity, margin_used, total_trades
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
-      RETURNING *
-    `, [
-      id,
-      tenantId,
-      subBrokerId,
-      subBrokerName,
-      brokerId,
-      resolvedBrokerName,
-      masterId,
-      resolvedMasterName,
-      clientCode,
-      data.name || 'New Client',
-      data.email || 'client@tradematrix.io',
-      data.phone || '+91 98333 00000',
-      resolvedStatus,
-      resolvedKycStatus,
-      initialBalance,
-      initialMargin,
-      0.00,
-      0
-    ]);
+    let res: any;
+    try {
+      res = await this.executeQuery(`
+        INSERT INTO clients (
+          id, tenant_id, sub_broker_id, sub_broker_name, broker_id, broker_name, master_id, master_name,
+          client_code, referral_code, password_hash, name, email, phone, status, kyc_status, balance, equity, margin_used, total_trades
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+        ON CONFLICT (id) DO UPDATE SET
+          name = EXCLUDED.name,
+          email = EXCLUDED.email,
+          phone = EXCLUDED.phone,
+          status = EXCLUDED.status,
+          password_hash = COALESCE(EXCLUDED.password_hash, clients.password_hash),
+          updated_at = CURRENT_TIMESTAMP
+        RETURNING *
+      `, [
+        id,
+        tenantId,
+        subBrokerId,
+        subBrokerName,
+        brokerId,
+        resolvedBrokerName,
+        masterId,
+        resolvedMasterName,
+        clientCode,
+        referralCode,
+        passwordHash,
+        data.name || 'New Client',
+        email,
+        data.phone || '+91 98333 00000',
+        resolvedStatus,
+        resolvedKycStatus,
+        initialBalance,
+        initialMargin,
+        0.00,
+        0
+      ]);
+    } catch (err: any) {
+      if (err?.code === '23505') {
+        throw this.buildConflictError(`A Client or user account with email ${email} already exists.`);
+      }
+      throw err;
+    }
 
     // Update parent sub-broker client count if assigned
     if (subBrokerId) {
       await this.executeQuery(
         'UPDATE sub_brokers SET clients_count = clients_count + 1 WHERE id = $1',
         [subBrokerId]
-      );
+      ).catch(() => {});
     }
 
     const r = res.rows[0];

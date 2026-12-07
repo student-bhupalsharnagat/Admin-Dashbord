@@ -1064,12 +1064,26 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
     const today = new Date().toISOString().split('T')[0];
 
     try {
+      const postEntity = async (endpoint: string, payload: any, fallbackErr: string) => {
+        const res = await apiFetch(endpoint, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          const errMsg = errData.message || errData.error || fallbackErr;
+          notify(errMsg, 'warning');
+          return null;
+        }
+        return await res.json();
+      };
+
       if (level === 'masters') {
         const newMaster = {
-          id: formData.id || `MST00${mastersList.length + 1}`,
           name: formData.name,
           company: formData.company || `${formData.name} Ltd`,
-          email: formData.email || `admin@${formData.name.toLowerCase().replace(/\s+/g, '')}.com`,
+          email: (formData.email || '').trim().toLowerCase(),
           brokers: Number(formData.brokers) || 0,
           clients: Number(formData.clients) || 0,
           turnover: formData.turnover || '₹0.0M',
@@ -1079,14 +1093,10 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           created: today,
           region: formData.region || 'West (Mumbai)',
           phone: formData.phone || '+91 98000 00000',
-          password: formData.password || 'Password@123'
+          password: formData.password?.trim() || 'Password@123'
         };
-        const res = await fetch('/api/admin/masters', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newMaster)
-        });
-        const saved = res.ok ? await res.json() : newMaster;
+        const saved = await postEntity('/api/admin/masters', newMaster, 'Failed to create Master');
+        if (!saved) return;
         setMastersList([saved, ...mastersList]);
         notify(`Master ${saved.name} (${saved.id}) created successfully!`, 'success');
         onRefresh?.();
@@ -1095,13 +1105,12 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
         const resolvedMasterName = formData.masterName || selectedMaster?.name || formData.master || 'Apex Capital Group';
         const resolvedMasterId = formData.masterId || selectedMaster?.id || 'MST001';
         const newBroker = {
-          id: formData.id || `BRK00${brokersList.length + 1}`,
           name: formData.name,
           master: resolvedMasterName,
           masterName: resolvedMasterName,
           masterId: resolvedMasterId,
           parentMaster: resolvedMasterName,
-          email: formData.email || `broker@${formData.name.toLowerCase().replace(/\s+/g, '')}.com`,
+          email: (formData.email || '').trim().toLowerCase(),
           subBrokers: Number(formData.subBrokers) || 0,
           clients: Number(formData.clients) || 0,
           turnover: formData.turnover || '$0.0M',
@@ -1110,14 +1119,10 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           status: formData.status || 'ACTIVE',
           created: today,
           phone: formData.phone || '+91 98111 00000',
-          password: formData.password || 'Password@123'
+          password: formData.password?.trim() || 'Password@123'
         };
-        const res = await fetch('/api/admin/brokers', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newBroker)
-        });
-        const saved = res.ok ? await res.json() : newBroker;
+        const saved = await postEntity('/api/admin/brokers', newBroker, 'Failed to create Broker');
+        if (!saved) return;
         setBrokersList([saved, ...brokersList]);
         notify(`Broker ${saved.name} (${saved.id}) registered!`, 'success');
         onRefresh?.();
@@ -1126,13 +1131,12 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
         const resolvedBrokerName = formData.brokerName || selectedBroker?.name || formData.parentBroker || 'Ryan Chen';
         const resolvedBrokerId = formData.brokerId || selectedBroker?.id || 'BRK001';
         const newSub = {
-          id: formData.id || `SBK00${subBrokersList.length + 1}`,
           name: formData.name,
           parentBroker: resolvedBrokerName,
           brokerName: resolvedBrokerName,
           brokerId: resolvedBrokerId,
           broker_id: resolvedBrokerId,
-          email: formData.email || `sub@${formData.name.toLowerCase().replace(/\s+/g, '')}.com`,
+          email: (formData.email || '').trim().toLowerCase(),
           clients: Number(formData.clients) || 0,
           turnover: formData.turnover || '$0.0M',
           commission: formData.commission || '$0',
@@ -1140,14 +1144,10 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           status: formData.status || 'ACTIVE',
           created: today,
           phone: formData.phone || '+91 98222 00000',
-          password: formData.password || 'Password@123'
+          password: formData.password?.trim() || 'Password@123'
         };
-        const res = await fetch('/api/admin/sub-brokers', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newSub)
-        });
-        const saved = res.ok ? await res.json() : newSub;
+        const saved = await postEntity('/api/admin/sub-brokers', newSub, 'Failed to create Sub-Broker');
+        if (!saved) return;
         setSubBrokersList([saved, ...subBrokersList]);
         notify(`Sub-Broker ${saved.name} (${saved.id}) added!`, 'success');
         onRefresh?.();
@@ -1155,9 +1155,8 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
         const selectedBroker = brokersList.find(b => b.name === formData.broker || b.id === formData.broker || b.id === formData.brokerId);
         const selectedSub = subBrokersList.find(sb => sb.id === formData.subBrokerId || sb.name === formData.subBroker || sb.id === formData.subBroker);
         const newClient = {
-          id: formData.id || `CLT00${clientsList.length + 1}`,
           name: formData.name,
-          email: (formData.email || 'client@mail.com').trim().toLowerCase(),
+          email: (formData.email || '').trim().toLowerCase(),
           master: formData.master || 'Apex Capital',
           broker: selectedBroker?.name || formData.broker || 'Ryan Chen',
           broker_id: selectedBroker?.id || formData.brokerId || 'BRK001',
@@ -1170,29 +1169,18 @@ export const HierarchyViews: React.FC<HierarchyViewsProps> = ({
           openPositions: 0,
           created: today,
           phone: formData.phone || '+91 98333 00000',
-          password: formData.password || 'Password@123'
+          password: formData.password?.trim() || 'Password@123'
         };
-        const res = await fetch('/api/admin/clients', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(newClient)
-        });
-        if (!res.ok) {
-          const errData = await res.json().catch(() => ({}));
-          const errMsg = errData.message || errData.error || 'Failed to onboard client';
-          notify(errMsg, 'warning');
-          return;
-        }
-        const saved = await res.json();
+        const saved = await postEntity('/api/admin/clients', newClient, 'Failed to onboard client');
+        if (!saved) return;
         setClientsList([saved, ...clientsList]);
         notify(`Client ${saved.name} (${saved.id}) onboarded!`, 'success');
         onRefresh?.();
       }
-    } catch {
-      notify(`Failed to save ${level} entity`, 'warning');
+      setModalType(null);
+    } catch (err: any) {
+      notify(err?.message || `Failed to save ${level} entity`, 'warning');
     }
-
-    setModalType(null);
   };
 
   // Save Edited Entity

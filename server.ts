@@ -27,6 +27,7 @@ import {
 import {
   hashPassword,
   verifyPassword,
+  verifyPasswordAndUpgrade,
   createAuthenticatedSession,
   invalidateSession,
   invalidateAllUserSessions,
@@ -75,6 +76,7 @@ async function ensureHierarchyColumns(): Promise<void> {
       query(`ALTER TABLE clients ADD COLUMN IF NOT EXISTS password_hash VARCHAR(255)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS client_code VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS hierarchy_id VARCHAR(64)`),
+      query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS referral_code VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS master_id VARCHAR(64)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS master_name VARCHAR(255)`),
       query(`ALTER TABLE users ADD COLUMN IF NOT EXISTS broker_id VARCHAR(64)`),
@@ -1728,66 +1730,398 @@ async function startServer() {
     });
   });
 
+  type SignupHierarchyRole = 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'CLIENT';
+
+  function normalizeSignupRole(rawRole?: unknown): SignupHierarchyRole | 'PRIVILEGED' {
+    if (rawRole === undefined || rawRole === null || String(rawRole).trim() === '') {
+      return 'CLIENT';
+    }
+    const normalized = String(rawRole).trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (normalized === 'MASTER' || normalized === 'MASTER_FRANCHISE') return 'MASTER';
+    if (normalized === 'BROKER') return 'BROKER';
+    if (normalized === 'SUB_BROKER' || normalized === 'SUBBROKER') return 'SUB_BROKER';
+    if (normalized === 'CLIENT' || normalized === 'CLIENT_(TRADER)' || normalized === 'TRADER' || normalized === 'TRADER_CLIENT') {
+      return 'CLIENT';
+    }
+    if (['SUPER_ADMIN', 'PLATFORM_OWNER', 'ADMIN', 'TENANT_ADMIN', 'COMPLIANCE_OFFICER', 'RISK_MANAGER'].includes(normalized)) {
+      return 'PRIVILEGED';
+    }
+    return 'CLIENT';
+  }
+
+  function formatHierarchyRouteError(err: any, fallbackMessage: string): { status: number; body: { error: string; message: string } } {
+    if (err?.statusCode === 409 || err?.code === 'EMAIL_EXISTS' || err?.code === '23505') {
+      return {
+        status: 409,
+        body: {
+          error: 'EMAIL_EXISTS',
+          message: err?.message || 'An account with this email address already exists.'
+        }
+      };
+    }
+    if (err?.statusCode === 400 || err?.code === 'VALIDATION_ERROR' || err?.code === 'WEAK_PASSWORD' || err?.code === '23502' || err?.code === '23503') {
+      return {
+        status: 400,
+        body: {
+          error: err?.code || 'VALIDATION_ERROR',
+          message: err?.message || 'Invalid account or hierarchy fields provided.'
+        }
+      };
+    }
+    return {
+      status: 500,
+      body: {
+        error: 'SERVER_ERROR',
+        message: err?.message || fallbackMessage
+      }
+    };
+  }
+
+  async function resolveCanonicalEntityId(role: string, email?: string | null, currentHierarchyId?: string | null): Promise<string | null> {
+    const roleUpper = (role || '').toUpperCase();
+    const tableMap: Record<string, string> = {
+      MASTER: 'masters',
+      BROKER: 'brokers',
+      SUB_BROKER: 'sub_brokers',
+      CLIENT: 'clients'
+    };
+    const table = tableMap[roleUpper];
+    if (!table) return currentHierarchyId || null;
+
+    const cleanHier = (currentHierarchyId || '').trim();
+    if (cleanHier && !cleanHier.startsWith('TNT-') && cleanHier !== 'vertex-default') {
+      const exactHit = await query<{ id: string }>(`SELECT id FROM ${table} WHERE id = $1 LIMIT 1`, [cleanHier]).catch(() => ({ rows: [] as any[] }));
+      if (exactHit.rows[0]?.id) return exactHit.rows[0].id;
+    }
+
+    if (email) {
+      const emailHit = await query<{ id: string }>(`SELECT id FROM ${table} WHERE LOWER(email) = LOWER($1) LIMIT 1`, [email.trim()]).catch(() => ({ rows: [] as any[] }));
+      if (emailHit.rows[0]?.id) return emailHit.rows[0].id;
+    }
+    return cleanHier || null;
+  }
+
+  async function healUserRowFromEntity(params: {
+    entityId: string;
+    tenantId: string | null;
+    name: string;
+    email: string;
+    role: string;
+    status: string;
+    passwordHash?: string | null;
+    phone?: string | null;
+    masterId?: string | null;
+    masterName?: string | null;
+    brokerId?: string | null;
+    brokerName?: string | null;
+    subBrokerId?: string | null;
+    subBrokerName?: string | null;
+    clientCode?: string | null;
+  }): Promise<any | null> {
+    const roleUpper = (params.role || 'CLIENT').toUpperCase();
+    const cleanEmail = (params.email || `${roleUpper.toLowerCase()}_${params.entityId.toLowerCase()}@tradematrix.io`).trim().toLowerCase();
+    const userId = `usr_${roleUpper.toLowerCase()}_${params.entityId.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+    const resolvedTenantId = params.tenantId || 'TNT-001';
+    const isSuspended = String(params.status || 'ACTIVE').toUpperCase() === 'SUSPENDED';
+
+    const upsertRes = await query<any>(
+      `INSERT INTO users (
+        id, tenant_id, name, email, role, status, password_hash, phone,
+        hierarchy_level, hierarchy_id, is_suspended, master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, client_code, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, CURRENT_TIMESTAMP)
+      ON CONFLICT (email) DO UPDATE SET
+        role = EXCLUDED.role,
+        name = COALESCE(NULLIF(EXCLUDED.name, ''), users.name),
+        tenant_id = COALESCE(EXCLUDED.tenant_id, users.tenant_id),
+        hierarchy_level = EXCLUDED.hierarchy_level,
+        hierarchy_id = COALESCE(NULLIF(EXCLUDED.hierarchy_id, ''), users.hierarchy_id),
+        status = EXCLUDED.status,
+        is_suspended = EXCLUDED.is_suspended,
+        phone = COALESCE(EXCLUDED.phone, users.phone),
+        password_hash = COALESCE(users.password_hash, EXCLUDED.password_hash),
+        master_id = COALESCE(EXCLUDED.master_id, users.master_id),
+        master_name = COALESCE(EXCLUDED.master_name, users.master_name),
+        broker_id = COALESCE(EXCLUDED.broker_id, users.broker_id),
+        broker_name = COALESCE(EXCLUDED.broker_name, users.broker_name),
+        sub_broker_id = COALESCE(EXCLUDED.sub_broker_id, users.sub_broker_id),
+        sub_broker_name = COALESCE(EXCLUDED.sub_broker_name, users.sub_broker_name),
+        client_code = COALESCE(EXCLUDED.client_code, users.client_code),
+        updated_at = CURRENT_TIMESTAMP
+      RETURNING id, tenant_id, name, email, role, status, password_hash, phone, hierarchy_level, hierarchy_id, is_suspended, client_code`,
+      [
+        userId,
+        resolvedTenantId,
+        params.name || cleanEmail,
+        cleanEmail,
+        roleUpper,
+        params.status || 'ACTIVE',
+        params.passwordHash || null,
+        params.phone || null,
+        roleUpper,
+        params.entityId,
+        isSuspended,
+        params.masterId || null,
+        params.masterName || null,
+        params.brokerId || null,
+        params.brokerName || null,
+        params.subBrokerId || null,
+        params.subBrokerName || null,
+        params.clientCode || null
+      ]
+    ).catch(() => ({ rows: [] as any[] }));
+
+    return upsertRes.rows[0] || null;
+  }
+
+  async function findAccountForLogin(cleanIdentifier: string): Promise<any | null> {
+    const digitsOnly = cleanIdentifier.replace(/\D/g, '');
+    const last10 = digitsOnly.length >= 10 ? digitsOnly.slice(-10) : '';
+
+    // 1. Primary lookup across users table (email, id, hierarchy_id, client_code, raw phone, or last-10 phone digits)
+    const userRes = await query<any>(
+      `SELECT id, tenant_id, name, email, role, status, password_hash, phone, hierarchy_level, hierarchy_id, is_suspended, client_code
+       FROM users
+       WHERE LOWER(email) = LOWER($1)
+          OR LOWER(id) = LOWER($1)
+          OR LOWER(COALESCE(hierarchy_id, '')) = LOWER($1)
+          OR LOWER(COALESCE(client_code, '')) = LOWER($1)
+          OR COALESCE(phone, '') = $1
+          OR ($2 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+       LIMIT 1`,
+      [cleanIdentifier, last10]
+    );
+    let userRecord = userRes.rows[0] || null;
+
+    if (userRecord && userRecord.password_hash) {
+      const canonicalId = await resolveCanonicalEntityId(userRecord.role, userRecord.email, userRecord.hierarchy_id);
+      if (canonicalId && canonicalId !== userRecord.hierarchy_id) {
+        userRecord.hierarchy_id = canonicalId;
+        void query('UPDATE users SET hierarchy_id = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2', [canonicalId, userRecord.id]).catch(() => {});
+      }
+      return userRecord;
+    }
+
+    // 2. Fallback lookup across masters, brokers, sub_brokers, clients when missing from users or missing password_hash
+    const entityQueries: Array<{ table: string; role: 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'CLIENT'; sql: string }> = [
+      {
+        table: 'masters',
+        role: 'MASTER',
+        sql: `SELECT id, tenant_id, name, email, phone, status, password_hash, id as master_id, name as master_name, NULL::text as broker_id, NULL::text as broker_name, NULL::text as sub_broker_id, NULL::text as sub_broker_name, NULL::text as client_code
+              FROM masters
+              WHERE LOWER(email) = LOWER($1) OR LOWER(id) = LOWER($1) OR LOWER(COALESCE(code, '')) = LOWER($1) OR LOWER(COALESCE(referral_code, '')) = LOWER($1)
+                 OR COALESCE(phone, '') = $1 OR ($2 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+              LIMIT 1`
+      },
+      {
+        table: 'brokers',
+        role: 'BROKER',
+        sql: `SELECT id, tenant_id, name, email, phone, status, password_hash, master_id, master_name, id as broker_id, name as broker_name, NULL::text as sub_broker_id, NULL::text as sub_broker_name, NULL::text as client_code
+              FROM brokers
+              WHERE LOWER(email) = LOWER($1) OR LOWER(id) = LOWER($1) OR LOWER(COALESCE(code, '')) = LOWER($1) OR LOWER(COALESCE(referral_code, '')) = LOWER($1)
+                 OR COALESCE(phone, '') = $1 OR ($2 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+              LIMIT 1`
+      },
+      {
+        table: 'sub_brokers',
+        role: 'SUB_BROKER',
+        sql: `SELECT id, tenant_id, name, email, phone, status, password_hash, master_id, master_name, broker_id, broker_name, id as sub_broker_id, name as sub_broker_name, NULL::text as client_code
+              FROM sub_brokers
+              WHERE LOWER(email) = LOWER($1) OR LOWER(id) = LOWER($1) OR LOWER(COALESCE(code, '')) = LOWER($1) OR LOWER(COALESCE(referral_code, '')) = LOWER($1)
+                 OR COALESCE(phone, '') = $1 OR ($2 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+              LIMIT 1`
+      },
+      {
+        table: 'clients',
+        role: 'CLIENT',
+        sql: `SELECT id, tenant_id, name, email, phone, status, password_hash, master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, client_code
+              FROM clients
+              WHERE LOWER(email) = LOWER($1) OR LOWER(id) = LOWER($1) OR LOWER(COALESCE(client_code, '')) = LOWER($1) OR LOWER(COALESCE(referral_code, '')) = LOWER($1)
+                 OR COALESCE(phone, '') = $1 OR ($2 <> '' AND RIGHT(REGEXP_REPLACE(COALESCE(phone, ''), '[^0-9]', '', 'g'), 10) = $2)
+              LIMIT 1`
+      }
+    ];
+
+    for (const qSpec of entityQueries) {
+      const eRes = await query<any>(qSpec.sql, [cleanIdentifier, last10]).catch(() => ({ rows: [] as any[] }));
+      const row = eRes.rows[0];
+      if (!row) continue;
+
+      const effectiveHash = row.password_hash || userRecord?.password_hash || null;
+      const healed = await healUserRowFromEntity({
+        entityId: row.id,
+        tenantId: row.tenant_id || userRecord?.tenant_id || 'TNT-001',
+        name: row.name,
+        email: row.email || userRecord?.email,
+        role: qSpec.role,
+        status: row.status || 'ACTIVE',
+        passwordHash: effectiveHash,
+        phone: row.phone,
+        masterId: row.master_id,
+        masterName: row.master_name,
+        brokerId: row.broker_id,
+        brokerName: row.broker_name,
+        subBrokerId: row.sub_broker_id,
+        subBrokerName: row.sub_broker_name,
+        clientCode: row.client_code
+      });
+
+      return healed || {
+        id: userRecord?.id || `usr_${qSpec.role.toLowerCase()}_${row.id.toLowerCase().replace(/[^a-z0-9]/g, '')}`,
+        tenant_id: row.tenant_id || 'TNT-001',
+        name: row.name,
+        email: (row.email || '').trim().toLowerCase(),
+        role: qSpec.role,
+        status: row.status || 'ACTIVE',
+        password_hash: effectiveHash,
+        phone: row.phone,
+        hierarchy_level: qSpec.role,
+        hierarchy_id: row.id,
+        is_suspended: String(row.status || '').toUpperCase() === 'SUSPENDED',
+        client_code: row.client_code || null
+      };
+    }
+
+    return userRecord;
+  }
+
   app.post('/api/auth/login', authRateLimiter, async (req, res) => {
     try {
-      const { email, password } = req.body;
+      await ensureHierarchyColumns();
+      const { email, identifier, phone, userId, password } = req.body || {};
+      const cleanIdentifier = String(email || identifier || userId || phone || '').trim();
       const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
       const userAgent = req.headers['user-agent'] || 'Desktop Browser';
 
-      if (!email || !password) {
+      if (!cleanIdentifier || !password) {
         return res.status(400).json({
           error: 'MISSING_CREDENTIALS',
           message: 'Email and password are required.'
         });
       }
 
-      if (typeof password !== 'string' || password.length < 8) {
+      if (typeof password !== 'string' || password.length < 6) {
         return res.status(400).json({
           error: 'INVALID_CREDENTIALS',
-          message: 'Password must be at least 8 characters long.'
+          message: 'Password must be at least 6 characters long.'
         });
       }
 
-      // Query user from PostgreSQL database
-      const { rows } = await query<{
-        id: string;
-        tenant_id: string | null;
-        name: string;
-        email: string;
-        role: string;
-        status: string;
-        password_hash: string | null;
-        hierarchy_level: string | null;
-        hierarchy_id: string | null;
-        is_suspended: boolean | null;
-      }>(
-        `SELECT id, tenant_id, name, email, role, status, password_hash, hierarchy_level, hierarchy_id, is_suspended
-         FROM users
-         WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-        [email.trim()]
-      );
+      let userRecord = await findAccountForLogin(cleanIdentifier);
 
-      let userRecord = rows[0];
-
-      // If user not found on first boot, re-run auth seeder in case database was freshly migrated
+      // If still not found on freshly migrated DB, run auth seeder once and recheck locally
       if (!userRecord) {
         await seedAuthAndRbac();
-        const recheck = await query<any>(
-          `SELECT id, tenant_id, name, email, role, status, password_hash, hierarchy_level, hierarchy_id, is_suspended
-           FROM users
-           WHERE LOWER(email) = LOWER($1) LIMIT 1`,
-          [email.trim()]
-        );
-        userRecord = recheck.rows[0];
+        userRecord = await findAccountForLogin(cleanIdentifier);
+      }
+
+      // One-time HMAC JIT lookup against User-Panel-Dashbord if still absent locally
+      if (!userRecord && appConfig.userPanelBaseUrl) {
+        const jitRes = await tradingPlatformClient.sendSignedToTarget<any>(
+          appConfig.userPanelBaseUrl,
+          '/api/internal/v1/auth/lookup-credential',
+          { identifier: cleanIdentifier, email: cleanIdentifier },
+          'TNT-001',
+          { timeoutMs: 5000, retries: 0 }
+        ).catch(() => null);
+
+        if (jitRes?.success && jitRes.data?.found && jitRes.data?.user) {
+          const remote = jitRes.data.user;
+          const remoteRole = String(remote.role || 'CLIENT').toUpperCase();
+          const remoteEmail = String(remote.email || cleanIdentifier).trim().toLowerCase();
+          const remoteHash = remote.passwordHash || remote.password_hash || null;
+          const canonicalEntityId =
+            remoteRole === 'MASTER'
+              ? (remote.masterId || remote.hierarchyId || remote.id)
+              : remoteRole === 'BROKER'
+                ? (remote.brokerId || remote.hierarchyId || remote.id)
+                : remoteRole === 'SUB_BROKER'
+                  ? (remote.subBrokerId || remote.hierarchyId || remote.id)
+                  : (remote.hierarchyId || remote.id);
+
+          try {
+            if (remoteRole === 'MASTER') {
+              await activeTradingDataProvider.createMaster({
+                id: canonicalEntityId,
+                name: remote.name,
+                email: remoteEmail,
+                phone: remote.phone,
+                tenant_id: remote.tenantId || 'TNT-001',
+                status: remote.status || 'ACTIVE',
+                passwordHash: remoteHash,
+                allowUpsertByEmail: true
+              } as any);
+            } else if (remoteRole === 'BROKER') {
+              await activeTradingDataProvider.createBroker({
+                id: canonicalEntityId,
+                name: remote.name,
+                email: remoteEmail,
+                phone: remote.phone,
+                tenant_id: remote.tenantId || 'TNT-001',
+                master_id: remote.masterId || undefined,
+                status: remote.status || 'ACTIVE',
+                passwordHash: remoteHash,
+                allowUpsertByEmail: true
+              } as any);
+            } else if (remoteRole === 'SUB_BROKER') {
+              await activeTradingDataProvider.createSubBroker({
+                id: canonicalEntityId,
+                name: remote.name,
+                email: remoteEmail,
+                phone: remote.phone,
+                tenant_id: remote.tenantId || 'TNT-001',
+                broker_id: remote.brokerId || undefined,
+                master_id: remote.masterId || undefined,
+                status: remote.status || 'ACTIVE',
+                passwordHash: remoteHash,
+                allowUpsertByEmail: true
+              } as any);
+            } else if (remoteRole === 'CLIENT') {
+              await activeTradingDataProvider.createClient({
+                id: canonicalEntityId,
+                name: remote.name,
+                email: remoteEmail,
+                phone: remote.phone,
+                tenant_id: remote.tenantId || 'TNT-001',
+                master_id: remote.masterId || undefined,
+                broker_id: remote.brokerId || undefined,
+                sub_broker_id: remote.subBrokerId || undefined,
+                client_code: remote.userId || undefined,
+                status: remote.status || 'ACTIVE',
+                passwordHash: remoteHash,
+                allowUpsertByEmail: true
+              } as any);
+            }
+          } catch (jitEntityErr) {
+            console.warn('[Auth API] JIT entity hydration notice:', (jitEntityErr as any)?.message || jitEntityErr);
+          }
+
+          userRecord = await healUserRowFromEntity({
+            entityId: canonicalEntityId || remote.id,
+            tenantId: remote.tenantId || 'TNT-001',
+            name: remote.name,
+            email: remoteEmail,
+            role: remoteRole,
+            status: remote.status || 'ACTIVE',
+            passwordHash: remoteHash,
+            phone: remote.phone,
+            masterId: remote.masterId || null,
+            masterName: remote.masterName || null,
+            brokerId: remote.brokerId || null,
+            brokerName: remote.brokerName || null,
+            subBrokerId: remote.subBrokerId || null,
+            subBrokerName: remote.subBrokerName || null,
+            clientCode: remote.userId || null
+          });
+        }
       }
 
       if (!userRecord) {
         await writeSecurityAuditLog({
           tenantId: null,
-          userName: email,
+          userName: cleanIdentifier,
           action: 'LOGIN_FAILURE',
           module: 'AUTH',
-          details: `Sign in failed: Account '${email}' does not exist`,
+          details: `Sign in failed: Account '${cleanIdentifier}' does not exist`,
           ipAddress
         });
         return res.status(401).json({
@@ -1812,9 +2146,9 @@ async function startServer() {
         });
       }
 
-      // Verify password
-      const isPasswordValid = await verifyPassword(password, userRecord.password_hash || '');
-      if (!isPasswordValid) {
+      // Verify password (with legacy plaintext auto-upgrade to bcrypt)
+      const passResult = await verifyPasswordAndUpgrade(password, userRecord.password_hash || '');
+      if (!passResult.valid) {
         await writeSecurityAuditLog({
           tenantId: userRecord.tenant_id,
           userName: userRecord.name,
@@ -1827,6 +2161,26 @@ async function startServer() {
           error: 'INVALID_CREDENTIALS',
           message: 'Invalid email or password.'
         });
+      }
+
+      if (passResult.upgradedHash) {
+        await query(
+          'UPDATE users SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [passResult.upgradedHash, userRecord.id]
+        ).catch(() => {});
+        const upgradeTableMap: Record<string, string> = {
+          MASTER: 'masters',
+          BROKER: 'brokers',
+          SUB_BROKER: 'sub_brokers',
+          CLIENT: 'clients'
+        };
+        const upgradeTable = upgradeTableMap[(userRecord.role || '').toUpperCase()];
+        if (upgradeTable) {
+          await query(
+            `UPDATE ${upgradeTable} SET password_hash = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 OR LOWER(email) = LOWER($3)`,
+            [passResult.upgradedHash, userRecord.hierarchy_id || '', userRecord.email || '']
+          ).catch(() => {});
+        }
       }
 
       // Explicitly reject non-admin roles (CLIENT, TRADER) attempting to log into Admin Panel
@@ -1842,9 +2196,15 @@ async function startServer() {
         });
         return res.status(403).json({
           error: 'FORBIDDEN',
-          message: 'Access Denied: Trader Clients cannot access the Admin Portal. Please login via the Trading Platform.'
+          message: 'Access Denied: Trader Clients cannot access the Admin Portal. Please login via the Trading Platform.',
+          tradingPlatformUrl: appConfig.tradingPlatformBaseUrl
         });
       }
+
+      // Guarantee canonical entity hierarchy_id for Master, Broker, Sub-Broker
+      const canonicalHierarchyId =
+        (await resolveCanonicalEntityId(userRoleUpper, userRecord.email, userRecord.hierarchy_id)) ||
+        userRecord.hierarchy_id;
 
       // Update last_login
       await query(`UPDATE users SET last_login = CURRENT_TIMESTAMP WHERE id = $1`, [userRecord.id]);
@@ -1863,7 +2223,7 @@ async function startServer() {
         userName: userRecord.name,
         role: userRecord.role as UserRole,
         hierarchyLevel: (userRecord.hierarchy_level as HierarchyLevel) || (userRecord.tenant_id ? 'TENANT' : 'PLATFORM'),
-        hierarchyId: userRecord.hierarchy_id,
+        hierarchyId: canonicalHierarchyId,
         email: userRecord.email,
         ipAddress,
         device: userAgent.substring(0, 128)
@@ -1903,7 +2263,7 @@ async function startServer() {
           tenant_name: tenantName,
           client_code: (userRecord as any).client_code || 'vtx123',
           hierarchy_level: userRecord.hierarchy_level,
-          hierarchy_id: userRecord.hierarchy_id,
+          hierarchy_id: canonicalHierarchyId,
           status: userRecord.status,
           permissions
         },
@@ -1919,9 +2279,34 @@ async function startServer() {
   // User Registration Endpoint
   app.post('/api/auth/register', authRateLimiter, async (req, res) => {
     try {
-      const { name, email, password, tenantId, phone } = req.body;
-      // body.role is ignored; public signup always creates non-privileged CLIENT role
-      const role: UserRole = 'CLIENT';
+      await ensureHierarchyColumns();
+      const {
+        name,
+        email,
+        password,
+        tenantId,
+        phone,
+        role: rawRole,
+        roleCategory,
+        accountType,
+        company,
+        companyName,
+        masterId,
+        master_id,
+        brokerId,
+        broker_id,
+        commissionShare,
+        commission_share
+      } = req.body || {};
+
+      const mappedRole = normalizeSignupRole(rawRole ?? roleCategory ?? accountType);
+      if (mappedRole === 'PRIVILEGED') {
+        return res.status(403).json({
+          error: 'FORBIDDEN_ROLE',
+          message: 'Privileged platform administration roles cannot be created via public sign up.'
+        });
+      }
+
       const ipAddress = (req.headers['x-forwarded-for'] as string) || req.socket.remoteAddress || '127.0.0.1';
       const userAgent = (req.headers['user-agent'] as string) || 'Desktop Browser';
 
@@ -1932,81 +2317,275 @@ async function startServer() {
         });
       }
 
-      if (typeof password !== 'string' || password.length < 8) {
+      if (typeof password !== 'string' || password.length < 6) {
         return res.status(400).json({
           error: 'WEAK_PASSWORD',
-          message: 'Password must be at least 8 characters long.'
+          message: 'Password must be at least 6 characters long.'
         });
       }
 
-      const cleanEmail = email.trim().toLowerCase();
+      const cleanName = String(name).trim();
+      const cleanEmail = String(email).trim().toLowerCase();
+      if (!cleanEmail.includes('@')) {
+        return res.status(400).json({
+          error: 'INVALID_EMAIL',
+          message: 'Please provide a valid email address.'
+        });
+      }
 
-      // Check if user already exists
-      const existing = await query(
-        'SELECT id FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
+      // Reject duplicate email accounts rather than overwriting an existing active account
+      const existingUser = await query<{ id: string; password_hash: string | null }>(
+        'SELECT id, password_hash FROM users WHERE LOWER(email) = LOWER($1) LIMIT 1',
         [cleanEmail]
       );
-
-      if (existing.rows.length > 0) {
+      if (existingUser.rows.length > 0 && existingUser.rows[0].password_hash) {
         return res.status(409).json({
           error: 'EMAIL_EXISTS',
           message: 'An account with this email address already exists. Please sign in.'
         });
       }
 
-      // tenantId must be a valid ACTIVE tenant
-      const targetTenantId = typeof tenantId === 'string' ? tenantId.trim() : '';
-      if (!targetTenantId) {
-        return res.status(400).json({
-          error: 'INVALID_TENANT',
-          message: 'tenantId is required and must reference a valid ACTIVE tenant.'
-        });
+      // Resolve valid ACTIVE tenant (falling back to TNT-001 or default active tenant)
+      let assignedTenantId = typeof tenantId === 'string' ? tenantId.trim() : '';
+      let tenantName = 'Default Enterprise Tenant';
+      if (assignedTenantId) {
+        const tHit = await query<{ id: string; name: string; status: string }>(
+          'SELECT id, name, status FROM tenants WHERE id = $1 LIMIT 1',
+          [assignedTenantId]
+        );
+        if (tHit.rows.length > 0 && tHit.rows[0].status === 'ACTIVE') {
+          assignedTenantId = tHit.rows[0].id;
+          tenantName = tHit.rows[0].name;
+        } else {
+          assignedTenantId = '';
+        }
       }
-
-      const tenantRes = await query<{ id: string; name: string; status: string }>(
-        'SELECT id, name, status FROM tenants WHERE id = $1 LIMIT 1',
-        [targetTenantId]
-      );
-
-      if (tenantRes.rows.length === 0 || tenantRes.rows[0].status !== 'ACTIVE') {
-        return res.status(400).json({
-          error: 'INVALID_TENANT',
-          message: 'The specified tenant does not exist or is not active.'
-        });
+      if (!assignedTenantId) {
+        const defTenant = await query<{ id: string; name: string }>(
+          `SELECT id, name FROM tenants
+           WHERE UPPER(COALESCE(status, 'ACTIVE')) = 'ACTIVE'
+           ORDER BY CASE WHEN id = 'TNT-001' THEN 0 WHEN id = 'vertex-default' THEN 1 ELSE 2 END, created_at ASC
+           LIMIT 1`
+        );
+        if (defTenant.rows.length > 0) {
+          assignedTenantId = defTenant.rows[0].id;
+          tenantName = defTenant.rows[0].name;
+        } else {
+          assignedTenantId = 'TNT-001';
+          await query(
+            `INSERT INTO tenants (id, name, code, subdomain, plan, status)
+             VALUES ('TNT-001', 'Default Enterprise Tenant', 'TNT-001', 'tnt-001', 'ENTERPRISE', 'ACTIVE')
+             ON CONFLICT (id) DO NOTHING`
+          ).catch(() => {});
+        }
       }
-
-      const assignedTenantId = tenantRes.rows[0].id;
-      const tenantName = tenantRes.rows[0].name;
 
       const passwordHash = await hashPassword(password);
-      const newUserId = `usr_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-      const hierarchyLevel: HierarchyLevel = 'CLIENT';
-      const hierarchyId = assignedTenantId;
+      const resolvedCommissionShare = commissionShare ?? commission_share;
+      let createdEntity: any;
+      let hierarchyId: string;
+      let clientCode: string | null = null;
+      let resolvedMasterId: string | null = null;
+      let resolvedMasterName: string | null = null;
+      let resolvedBrokerId: string | null = null;
+      let resolvedBrokerName: string | null = null;
+      let resolvedSubBrokerId: string | null = null;
+      let resolvedSubBrokerName: string | null = null;
+      let syncType: 'master' | 'broker' | 'sub_broker' | 'client' = 'client';
+
+      if (mappedRole === 'MASTER') {
+        syncType = 'master';
+        createdEntity = await activeTradingDataProvider.createMaster({
+          tenant_id: assignedTenantId,
+          name: cleanName,
+          company: company || companyName || cleanName,
+          email: cleanEmail,
+          phone: phone || '+91 98000 00000',
+          status: 'ACTIVE',
+          commission_share: resolvedCommissionShare ?? 40,
+          passwordHash,
+          allowUpsertByEmail: true
+        } as any);
+        hierarchyId = createdEntity.id;
+        resolvedMasterId = createdEntity.id;
+        resolvedMasterName = createdEntity.name;
+      } else if (mappedRole === 'BROKER') {
+        syncType = 'broker';
+        createdEntity = await activeTradingDataProvider.createBroker({
+          tenant_id: assignedTenantId,
+          master_id: masterId || master_id || undefined,
+          name: cleanName,
+          company: company || companyName || cleanName,
+          email: cleanEmail,
+          phone: phone || '+91 98111 00000',
+          status: 'ACTIVE',
+          commission_share: resolvedCommissionShare ?? 40,
+          passwordHash,
+          allowUpsertByEmail: true
+        } as any);
+        hierarchyId = createdEntity.id;
+        resolvedMasterId = createdEntity.master_id || createdEntity.masterId || null;
+        resolvedMasterName = createdEntity.master_name || createdEntity.masterName || null;
+        resolvedBrokerId = createdEntity.id;
+        resolvedBrokerName = createdEntity.name;
+      } else if (mappedRole === 'SUB_BROKER') {
+        syncType = 'sub_broker';
+        createdEntity = await activeTradingDataProvider.createSubBroker({
+          tenant_id: assignedTenantId,
+          broker_id: brokerId || broker_id || undefined,
+          master_id: masterId || master_id || undefined,
+          name: cleanName,
+          email: cleanEmail,
+          phone: phone || '+91 98222 00000',
+          status: 'ACTIVE',
+          commission_share: resolvedCommissionShare ?? 20,
+          passwordHash,
+          allowUpsertByEmail: true
+        } as any);
+        hierarchyId = createdEntity.id;
+        resolvedMasterId = createdEntity.master_id || createdEntity.masterId || null;
+        resolvedMasterName = createdEntity.master_name || createdEntity.masterName || null;
+        resolvedBrokerId = createdEntity.broker_id || createdEntity.brokerId || null;
+        resolvedBrokerName = createdEntity.broker_name || createdEntity.brokerName || null;
+        resolvedSubBrokerId = createdEntity.id;
+        resolvedSubBrokerName = createdEntity.name;
+      } else {
+        syncType = 'client';
+        clientCode = `VTX-${Date.now().toString().slice(-4)}${Math.floor(Math.random() * 90 + 10)}`;
+        createdEntity = await activeTradingDataProvider.createClient({
+          name: cleanName,
+          email: cleanEmail,
+          phone: phone || '+91 98765 43210',
+          client_code: clientCode,
+          tenant_id: assignedTenantId,
+          master_id: masterId || master_id || undefined,
+          broker_id: brokerId || broker_id || undefined,
+          status: 'ACTIVE',
+          wallet_balance: 0,
+          available_margin: 0,
+          balance: 0,
+          passwordHash,
+          allowUpsertByEmail: true
+        } as any);
+        hierarchyId = createdEntity.id;
+        resolvedMasterId = createdEntity.master_id || createdEntity.masterId || null;
+        resolvedMasterName = createdEntity.master_name || createdEntity.masterName || null;
+        resolvedBrokerId = createdEntity.broker_id || createdEntity.brokerId || null;
+        resolvedBrokerName = createdEntity.broker_name || createdEntity.brokerName || null;
+        resolvedSubBrokerId = createdEntity.sub_broker_id || createdEntity.subBrokerId || null;
+        resolvedSubBrokerName = createdEntity.sub_broker_name || createdEntity.subBrokerName || null;
+      }
+
+      const newUserId = `usr_${mappedRole.toLowerCase()}_${hierarchyId.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
+      const hierarchyLevel: HierarchyLevel = mappedRole;
+      const referralCode = createdEntity?.referralCode || createdEntity?.referral_code || createdEntity?.code || clientCode || null;
 
       await query(
         `INSERT INTO users (
           id, tenant_id, name, email, role, status, password_hash,
-          phone, hierarchy_level, hierarchy_id, is_suspended, created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, false, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+          phone, hierarchy_level, hierarchy_id, is_suspended,
+          master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name,
+          client_code, referral_code, created_at, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, false, $10, $11, $12, $13, $14, $15, $16, $17, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT (email) DO UPDATE SET
+          name = EXCLUDED.name,
+          password_hash = EXCLUDED.password_hash,
+          role = EXCLUDED.role,
+          tenant_id = EXCLUDED.tenant_id,
+          hierarchy_level = EXCLUDED.hierarchy_level,
+          hierarchy_id = EXCLUDED.hierarchy_id,
+          status = 'ACTIVE',
+          is_suspended = false,
+          phone = COALESCE(EXCLUDED.phone, users.phone),
+          master_id = COALESCE(EXCLUDED.master_id, users.master_id),
+          master_name = COALESCE(EXCLUDED.master_name, users.master_name),
+          broker_id = COALESCE(EXCLUDED.broker_id, users.broker_id),
+          broker_name = COALESCE(EXCLUDED.broker_name, users.broker_name),
+          sub_broker_id = COALESCE(EXCLUDED.sub_broker_id, users.sub_broker_id),
+          sub_broker_name = COALESCE(EXCLUDED.sub_broker_name, users.sub_broker_name),
+          client_code = COALESCE(EXCLUDED.client_code, users.client_code),
+          referral_code = COALESCE(EXCLUDED.referral_code, users.referral_code),
+          updated_at = CURRENT_TIMESTAMP`,
         [
           newUserId,
           assignedTenantId,
-          name.trim(),
+          cleanName,
           cleanEmail,
-          role,
+          mappedRole,
           passwordHash,
           phone || null,
           hierarchyLevel,
-          hierarchyId
+          hierarchyId,
+          resolvedMasterId,
+          resolvedMasterName,
+          resolvedBrokerId,
+          resolvedBrokerName,
+          resolvedSubBrokerId,
+          resolvedSubBrokerName,
+          clientCode,
+          referralCode
         ]
       );
 
-      // Create authenticated session
+      void notifyHierarchyChange(
+        syncType,
+        'UPSERT',
+        {
+          ...createdEntity,
+          id: hierarchyId,
+          name: cleanName,
+          email: cleanEmail,
+          phone: phone || createdEntity?.phone || null,
+          role: mappedRole,
+          status: 'ACTIVE',
+          tenantId: assignedTenantId,
+          masterId: resolvedMasterId,
+          brokerId: resolvedBrokerId,
+          subBrokerId: resolvedSubBrokerId,
+          referralCode,
+          passwordHash,
+          initialBalance: 0
+        },
+        passwordHash,
+        { background: true, timeoutMs: 10000, retries: 3 }
+      ).catch((err) => console.warn('[POST /api/auth/register] Background S2S sync warning:', err?.message || err));
+
+      await writeSecurityAuditLog({
+        tenantId: assignedTenantId,
+        userName: cleanName,
+        action: 'USER_REGISTERED',
+        module: 'AUTH',
+        details: `New account registered: ${cleanEmail} (${mappedRole}, ${hierarchyId})`,
+        ipAddress
+      });
+
+      if (mappedRole === 'CLIENT') {
+        res.clearCookie('tradepro_session');
+        return res.status(201).json({
+          success: true,
+          message: 'Account created successfully! Please login via the Trading Platform.',
+          redirectToTradingPlatform: true,
+          tradingPlatformUrl: appConfig.tradingPlatformBaseUrl,
+          user: {
+            id: newUserId,
+            name: cleanName,
+            email: cleanEmail,
+            role: mappedRole,
+            tenant_id: assignedTenantId,
+            tenant_name: tenantName,
+            client_code: clientCode,
+            hierarchy_level: hierarchyLevel,
+            hierarchy_id: hierarchyId,
+            status: 'ACTIVE'
+          }
+        });
+      }
+
       const { token, sessionId, expiresAt } = await createAuthenticatedSession({
         userId: newUserId,
         tenantId: assignedTenantId,
-        userName: name.trim(),
-        role: role as any,
+        userName: cleanName,
+        role: mappedRole as any,
         hierarchyLevel,
         hierarchyId,
         email: cleanEmail,
@@ -2023,37 +2602,7 @@ async function startServer() {
         path: '/'
       });
 
-      await writeSecurityAuditLog({
-        tenantId: assignedTenantId,
-        userName: name.trim(),
-        action: 'USER_REGISTERED',
-        module: 'AUTH',
-        details: `New account registered: ${cleanEmail} (${role})`,
-        ipAddress
-      });
-
-      const permissions = await getPermissionsForRole(role as any);
-
-      // If registered account is a CLIENT, initialize client profile and code
-      let clientCode = `VTX-${Math.floor(10000 + Math.random() * 90000)}`;
-      if (role === 'CLIENT') {
-        try {
-          await activeTradingDataProvider.createClient({
-            id: newUserId,
-            name: name.trim(),
-            email: cleanEmail,
-            phone: phone || '+91 98765 43210',
-            client_code: clientCode,
-            tenant_id: assignedTenantId,
-            status: 'ACTIVE',
-            available_margin: 142840,
-            wallet_balance: 142840,
-            todays_pl: 252227
-          });
-        } catch (clientErr) {
-          console.warn('[Register] Client provider auto-create notice:', clientErr);
-        }
-      }
+      const permissions = await getPermissionsForRole(mappedRole as any);
 
       res.status(201).json({
         success: true,
@@ -2061,12 +2610,11 @@ async function startServer() {
         token,
         user: {
           id: newUserId,
-          name: name.trim(),
+          name: cleanName,
           email: cleanEmail,
-          role,
+          role: mappedRole,
           tenant_id: assignedTenantId,
           tenant_name: tenantName,
-          client_code: clientCode,
           hierarchy_level: hierarchyLevel,
           hierarchy_id: hierarchyId,
           status: 'ACTIVE',
@@ -2077,10 +2625,8 @@ async function startServer() {
       });
     } catch (err: any) {
       console.error('[Auth API] Registration exception:', err);
-      res.status(500).json({
-        error: 'SERVER_ERROR',
-        message: err.message || 'An error occurred during registration. Please try again.'
-      });
+      const formatted = formatHierarchyRouteError(err, 'An error occurred during registration. Please try again.');
+      res.status(formatted.status).json(formatted.body);
     }
   });
 
@@ -2920,6 +3466,7 @@ async function startServer() {
     email: string;
     role: 'MASTER' | 'BROKER' | 'SUB_BROKER' | 'CLIENT';
     password?: string;
+    passwordHash?: string;
     phone?: string;
     isUpdate?: boolean;
     masterId?: string | null;
@@ -2928,13 +3475,14 @@ async function startServer() {
     brokerName?: string | null;
     subBrokerId?: string | null;
     subBrokerName?: string | null;
+    referralCode?: string | null;
   }): Promise<string | null> {
     try {
       const hasExplicitPassword = typeof data.password === 'string' && data.password.trim().length >= 6;
       const userEmail = (data.email || `${data.role.toLowerCase()}_${data.entityId.toLowerCase()}@tradematrix.io`).toLowerCase().trim();
       const userId = `usr_${data.role.toLowerCase()}_${data.entityId.toLowerCase().replace(/[^a-z0-9]/g, '')}`;
 
-      if (data.isUpdate && !hasExplicitPassword) {
+      if (data.isUpdate && !hasExplicitPassword && !data.passwordHash) {
         const existing = await query<{ id: string; password_hash: string | null }>(
           'SELECT id, password_hash FROM users WHERE hierarchy_id = $1 OR LOWER(email) = LOWER($2) LIMIT 1',
           [data.entityId, userEmail]
@@ -2960,18 +3508,20 @@ async function startServer() {
       }
 
       const rawPassword = hasExplicitPassword ? data.password!.trim() : 'Password@123';
-      const passHash = await hashPassword(rawPassword);
+      const passHash = data.passwordHash || (await hashPassword(rawPassword));
       await query(`
         INSERT INTO users (
           id, tenant_id, name, email, role, status, password_hash, phone,
-          hierarchy_level, hierarchy_id, is_suspended, master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, updated_at
-        ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, false, $10, $11, $12, $13, $14, $15, CURRENT_TIMESTAMP)
+          hierarchy_level, hierarchy_id, is_suspended, master_id, master_name, broker_id, broker_name, sub_broker_id, sub_broker_name, referral_code, updated_at
+        ) VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, false, $10, $11, $12, $13, $14, $15, $16, CURRENT_TIMESTAMP)
         ON CONFLICT (email) DO UPDATE SET
           name = EXCLUDED.name,
           role = EXCLUDED.role,
           tenant_id = EXCLUDED.tenant_id,
           hierarchy_level = EXCLUDED.hierarchy_level,
           hierarchy_id = EXCLUDED.hierarchy_id,
+          status = 'ACTIVE',
+          is_suspended = false,
           phone = COALESCE(EXCLUDED.phone, users.phone),
           password_hash = COALESCE(EXCLUDED.password_hash, users.password_hash),
           master_id = COALESCE(EXCLUDED.master_id, users.master_id),
@@ -2980,6 +3530,7 @@ async function startServer() {
           broker_name = COALESCE(EXCLUDED.broker_name, users.broker_name),
           sub_broker_id = COALESCE(EXCLUDED.sub_broker_id, users.sub_broker_id),
           sub_broker_name = COALESCE(EXCLUDED.sub_broker_name, users.sub_broker_name),
+          referral_code = COALESCE(EXCLUDED.referral_code, users.referral_code),
           updated_at = CURRENT_TIMESTAMP
       `, [
         userId,
@@ -2996,7 +3547,8 @@ async function startServer() {
         data.brokerId || null,
         data.brokerName || null,
         data.subBrokerId || null,
-        data.subBrokerName || null
+        data.subBrokerName || null,
+        data.referralCode || null
       ]);
 
       const entityTableMap: Record<string, string> = {
@@ -3015,7 +3567,10 @@ async function startServer() {
 
       return passHash;
     } catch (err: any) {
-      console.warn(`[provisionHierarchyUser] Notice provisioning login for ${data.role} ${data.entityId}:`, err?.message || err);
+      console.error(`[provisionHierarchyUser] Error provisioning login for ${data.role} ${data.entityId}:`, err?.message || err);
+      if (!data.isUpdate) {
+        throw err;
+      }
       return null;
     }
   }
@@ -3197,21 +3752,34 @@ async function startServer() {
 
   app.post(['/api/admin/masters', '/api/admin/hierarchy/masters', '/api/masters'], authenticate, requirePermission('masters.create'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN']), async (req, res) => {
     try {
+      await ensureHierarchyColumns();
       const user = req.user!;
       const data = { ...req.body };
-      if (data.email) data.email = data.email.trim().toLowerCase();
+      if (!data.name || !data.email) {
+        return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Master name and email address are required.' });
+      }
+      if (typeof data.password === 'string' && data.password.trim().length > 0 && data.password.trim().length < 6) {
+        return res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters long.' });
+      }
+      data.email = String(data.email).trim().toLowerCase();
       if (user.role !== 'SUPER_ADMIN' && user.role !== 'PLATFORM_OWNER') {
         data.tenant_id = user.tenant_id;
       }
+      const rawPassword = typeof data.password === 'string' && data.password.trim().length >= 6 ? data.password.trim() : 'Password@123';
+      const passwordHash = await hashPassword(rawPassword);
+      data.passwordHash = passwordHash;
+
       const master = await activeTradingDataProvider.createMaster(data);
-      const passwordHash = await provisionHierarchyUser({
+      await provisionHierarchyUser({
         entityId: master.id,
         tenantId: master.tenant_id,
         name: master.name,
         email: master.email || data.email,
         role: 'MASTER',
-        password: req.body.password,
-        phone: master.phone || req.body.phone
+        password: rawPassword,
+        passwordHash,
+        phone: master.phone || req.body.phone,
+        referralCode: master.referralCode || master.code || null
       });
       void notifyHierarchyChange('master', 'UPSERT', {
         ...master,
@@ -3221,7 +3789,7 @@ async function startServer() {
         role: 'MASTER',
         status: master.status || 'ACTIVE',
         referralCode: master.referralCode || master.code || null
-      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+      }, passwordHash, { background: true, timeoutMs: 10000, retries: 3 })
         .catch((err) => console.warn('[POST /api/admin/masters] Background S2S sync warning:', err?.message || err));
       void writeSecurityAuditLog({
         tenantId: master.tenant_id,
@@ -3233,7 +3801,8 @@ async function startServer() {
       }).catch(() => {});
       res.status(201).json(master);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      const formatted = formatHierarchyRouteError(err, 'Failed to create master account.');
+      res.status(formatted.status).json(formatted.body);
     }
   });
 
@@ -3348,9 +3917,16 @@ async function startServer() {
 
   app.post(['/api/admin/brokers', '/api/admin/hierarchy/brokers', '/api/brokers'], authenticate, requirePermission('brokers.create'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER']), async (req, res) => {
     try {
+      await ensureHierarchyColumns();
       const user = req.user!;
       const data = { ...req.body };
-      if (data.email) data.email = data.email.trim().toLowerCase();
+      if (!data.name || !data.email) {
+        return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Broker name and email address are required.' });
+      }
+      if (typeof data.password === 'string' && data.password.trim().length > 0 && data.password.trim().length < 6) {
+        return res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters long.' });
+      }
+      data.email = String(data.email).trim().toLowerCase();
       if (user.role !== 'SUPER_ADMIN' && user.role !== 'PLATFORM_OWNER') {
         data.tenant_id = user.tenant_id;
       }
@@ -3358,15 +3934,23 @@ async function startServer() {
       if (user.role === 'MASTER' && user.hierarchy_id) {
         data.master_id = user.hierarchy_id;
       }
+      const rawPassword = typeof data.password === 'string' && data.password.trim().length >= 6 ? data.password.trim() : 'Password@123';
+      const passwordHash = await hashPassword(rawPassword);
+      data.passwordHash = passwordHash;
+
       const broker = await activeTradingDataProvider.createBroker(data);
-      const passwordHash = await provisionHierarchyUser({
+      await provisionHierarchyUser({
         entityId: broker.id,
         tenantId: broker.tenant_id,
         name: broker.name,
         email: broker.email || data.email,
         role: 'BROKER',
-        password: req.body.password,
-        phone: broker.phone || req.body.phone
+        password: rawPassword,
+        passwordHash,
+        phone: broker.phone || req.body.phone,
+        masterId: (broker as any).masterId || broker.master_id || null,
+        masterName: (broker as any).masterName || broker.master_name || null,
+        referralCode: broker.referralCode || broker.code || null
       });
       void notifyHierarchyChange('broker', 'UPSERT', {
         ...broker,
@@ -3376,7 +3960,7 @@ async function startServer() {
         role: 'BROKER',
         status: broker.status || 'ACTIVE',
         referralCode: broker.referralCode || broker.code || null
-      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+      }, passwordHash, { background: true, timeoutMs: 10000, retries: 3 })
         .catch((err) => console.warn('[POST /api/admin/brokers] Background S2S sync warning:', err?.message || err));
       void writeSecurityAuditLog({
         tenantId: broker.tenant_id,
@@ -3388,7 +3972,8 @@ async function startServer() {
       }).catch(() => {});
       res.status(201).json(broker);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      const formatted = formatHierarchyRouteError(err, 'Failed to create broker account.');
+      res.status(formatted.status).json(formatted.body);
     }
   });
 
@@ -3645,24 +4230,41 @@ async function startServer() {
 
   app.post(['/api/admin/sub-brokers', '/api/admin/hierarchy/sub-brokers', '/api/sub-brokers'], authenticate, requirePermission('sub_brokers.create'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), async (req, res) => {
     try {
+      await ensureHierarchyColumns();
       const user = req.user!;
       const data = { ...req.body };
-      if (data.email) data.email = data.email.trim().toLowerCase();
+      if (!data.name || !data.email) {
+        return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Sub-Broker name and email address are required.' });
+      }
+      if (typeof data.password === 'string' && data.password.trim().length > 0 && data.password.trim().length < 6) {
+        return res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters long.' });
+      }
+      data.email = String(data.email).trim().toLowerCase();
       if (user.role !== 'SUPER_ADMIN' && user.role !== 'PLATFORM_OWNER') {
         data.tenant_id = user.tenant_id;
       }
       if (user.role === 'BROKER' && user.hierarchy_id) {
         data.broker_id = user.hierarchy_id;
       }
+      const rawPassword = typeof data.password === 'string' && data.password.trim().length >= 6 ? data.password.trim() : 'Password@123';
+      const passwordHash = await hashPassword(rawPassword);
+      data.passwordHash = passwordHash;
+
       const subBroker = await activeTradingDataProvider.createSubBroker(data);
-      const passwordHash = await provisionHierarchyUser({
+      await provisionHierarchyUser({
         entityId: subBroker.id,
         tenantId: subBroker.tenant_id,
         name: subBroker.name,
         email: subBroker.email || data.email,
         role: 'SUB_BROKER',
-        password: req.body.password,
-        phone: subBroker.phone || req.body.phone
+        password: rawPassword,
+        passwordHash,
+        phone: subBroker.phone || req.body.phone,
+        masterId: (subBroker as any).master_id || (subBroker as any).masterId || null,
+        masterName: (subBroker as any).master_name || (subBroker as any).masterName || null,
+        brokerId: (subBroker as any).brokerId || subBroker.broker_id || null,
+        brokerName: (subBroker as any).brokerName || subBroker.broker_name || null,
+        referralCode: subBroker.referralCode || subBroker.code || null
       });
       void notifyHierarchyChange('sub_broker', 'UPSERT', {
         ...subBroker,
@@ -3672,7 +4274,7 @@ async function startServer() {
         role: 'SUB_BROKER',
         status: subBroker.status || 'ACTIVE',
         referralCode: subBroker.referralCode || subBroker.code || null
-      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+      }, passwordHash, { background: true, timeoutMs: 10000, retries: 3 })
         .catch((err) => console.warn('[POST /api/admin/sub-brokers] Background S2S sync warning:', err?.message || err));
       void writeSecurityAuditLog({
         tenantId: subBroker.tenant_id,
@@ -3684,7 +4286,8 @@ async function startServer() {
       }).catch(() => {});
       res.status(201).json(subBroker);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      const formatted = formatHierarchyRouteError(err, 'Failed to create sub-broker account.');
+      res.status(formatted.status).json(formatted.body);
     }
   });
 
@@ -4028,9 +4631,19 @@ async function startServer() {
 
   app.post(['/api/admin/clients', '/api/admin/hierarchy/clients', '/api/clients'], authenticate, requirePermission('clients.create'), requireRole(['SUPER_ADMIN', 'PLATFORM_OWNER', 'TENANT_ADMIN', 'MASTER', 'BROKER']), async (req, res) => {
     try {
+      await ensureHierarchyColumns();
       const user = req.user!;
       const data = { ...req.body };
-      if (data.email) data.email = data.email.trim().toLowerCase();
+      if (!data.name || !data.email) {
+        return res.status(400).json({ error: 'VALIDATION_ERROR', message: 'Client full name and email address are required.' });
+      }
+      if (typeof data.password === 'string' && data.password.trim().length > 0 && data.password.trim().length < 6) {
+        return res.status(400).json({ error: 'WEAK_PASSWORD', message: 'Password must be at least 6 characters long.' });
+      }
+      data.email = String(data.email).trim().toLowerCase();
+      const rawClientPassword = typeof data.password === 'string' && data.password.trim().length >= 6 ? data.password.trim() : 'Password@123';
+      const preHashedClientPw = await hashPassword(rawClientPassword);
+      data.passwordHash = preHashedClientPw;
       if (user.role !== 'SUPER_ADMIN' && user.role !== 'PLATFORM_OWNER') {
         data.tenant_id = user.tenant_id;
       }
@@ -4165,14 +4778,16 @@ async function startServer() {
         name: client.name,
         email: client.email || data.email,
         role: 'CLIENT',
-        password: req.body.password,
+        password: rawClientPassword,
+        passwordHash: preHashedClientPw,
         phone: client.phone || req.body.phone,
         masterId,
         masterName,
         brokerId,
         brokerName,
         subBrokerId,
-        subBrokerName
+        subBrokerName,
+        referralCode: (client as any).referral_code || client.client_code || null
       });
 
       // Persist hierarchy fields into PostgreSQL clients table
@@ -4222,7 +4837,7 @@ async function startServer() {
         brokerName,
         subBrokerId,
         subBrokerName
-      }, passwordHash, { background: true, timeoutMs: 3500, retries: 0 })
+      }, passwordHash, { background: true, timeoutMs: 10000, retries: 3 })
         .catch((err) => console.warn('[POST /api/admin/clients] Background S2S sync warning:', err?.message || err));
       void writeSecurityAuditLog({
         tenantId: client.tenant_id,
@@ -4234,7 +4849,8 @@ async function startServer() {
       }).catch(() => {});
       res.status(201).json(client);
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      const formatted = formatHierarchyRouteError(err, 'Failed to create client account.');
+      res.status(formatted.status).json(formatted.body);
     }
   });
 

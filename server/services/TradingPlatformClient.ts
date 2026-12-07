@@ -200,7 +200,7 @@ export class TradingPlatformClient {
 
         if (!res.ok && res.status >= 500 && attempt <= maxRetries) {
           lastError = new Error(`Remote HTTP ${res.status}`);
-          await new Promise(r => setTimeout(r, 400));
+          await new Promise(r => setTimeout(r, this.getRetryBackoffMs(attempt, maxRetries, true)));
           continue;
         }
 
@@ -216,7 +216,7 @@ export class TradingPlatformClient {
         clearTimeout(timeoutHandle);
         lastError = err;
         if (attempt <= maxRetries) {
-          await new Promise(r => setTimeout(r, 400));
+          await new Promise(r => setTimeout(r, this.getRetryBackoffMs(attempt, maxRetries, true)));
           continue;
         }
         return {
@@ -238,6 +238,13 @@ export class TradingPlatformClient {
       latencyMs: 0,
       error: lastError?.message || 'Request failed after retry'
     };
+  }
+
+  private getRetryBackoffMs(attempt: number, maxRetries: number, fastDefault = false): number {
+    if (maxRetries >= 3) {
+      return [1000, 3000, 6000][attempt - 1] ?? 6000;
+    }
+    return fastDefault ? 400 : Math.min(1000 * Math.pow(2, attempt - 1), 3000);
   }
 
   /**
@@ -347,8 +354,13 @@ export class TradingPlatformClient {
       return { valid: false, statusCode: 401, reason: 'Missing S2S signature or timestamp header' };
     }
 
-    // 3. Max age 5 minutes (300,000ms) to accommodate cloud deployment network and cold-start latency
-    const reqTime = isNaN(Number(timestamp)) ? new Date(timestamp).getTime() : Number(timestamp);
+    // 3. Max age 5 minutes (300,000ms) to accommodate both 10-digit Unix seconds and 13-digit Unix milliseconds
+    const rawNum = Number(timestamp);
+    const reqTime = Number.isNaN(rawNum)
+      ? new Date(timestamp).getTime()
+      : rawNum > 0 && rawNum < 1e12
+        ? rawNum * 1000
+        : rawNum;
     if (isNaN(reqTime)) {
       return { valid: false, statusCode: 401, reason: 'Invalid timestamp format' };
     }
@@ -847,8 +859,7 @@ export class TradingPlatformClient {
 
       if (attempt <= maxRetries) {
         this.metrics.retriesCount++;
-        const backoffMs = Math.min(1000 * Math.pow(2, attempt - 1), 3000);
-        await new Promise(res => setTimeout(res, backoffMs));
+        await new Promise(res => setTimeout(res, this.getRetryBackoffMs(attempt, maxRetries)));
       }
     }
 

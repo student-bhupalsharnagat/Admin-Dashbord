@@ -19,6 +19,7 @@ export const AddClientModal: React.FC<AddClientModalProps> = ({
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [password, setPassword] = useState('');
   const [initialDeposit, setInitialDeposit] = useState('250000');
   const [marginMultiplier, setMarginMultiplier] = useState('4x');
   const [loading, setLoading] = useState(false);
@@ -28,8 +29,12 @@ export const AddClientModal: React.FC<AddClientModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setError(null);
+    if (password && password.trim().length > 0 && password.trim().length < 6) {
+      setError('Password must be at least 6 characters long.');
+      return;
+    }
+    setLoading(true);
     const activeSubBrokerId = subBrokerId || subBrokers[0]?.id || '';
     const selectedSub = subBrokers.find(sb => sb.id === activeSubBrokerId);
     const brokerId = selectedSub?.broker_id || (selectedSub as any)?.brokerId || '';
@@ -47,7 +52,7 @@ export const AddClientModal: React.FC<AddClientModalProps> = ({
         name: name.trim(),
         email: email.trim().toLowerCase(),
         phone: phone.trim(),
-        password: 'Password@123',
+        password: password.trim() || 'Password@123',
         initialBalance: cleanDeposit,
         initial_balance: cleanDeposit,
         wallet_balance: cleanDeposit,
@@ -144,6 +149,17 @@ export const AddClientModal: React.FC<AddClientModalProps> = ({
                 required
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block font-medium text-slate-300 mb-1.5">Initial Password</label>
+            <input
+              type="password"
+              value={password}
+              onChange={e => setPassword(e.target.value)}
+              placeholder="Password@123 (Default)"
+              className="w-full px-3 py-2 bg-[#121c33] border border-[#1e2f52] rounded-lg text-slate-200 focus:outline-none focus:border-blue-500"
+            />
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

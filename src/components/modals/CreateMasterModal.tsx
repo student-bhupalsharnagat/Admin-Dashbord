@@ -25,11 +25,17 @@ export const CreateMasterModal: React.FC<CreateMasterModalProps> = ({
   const [commissionShare, setCommissionShare] = useState('');
   const [region, setRegion] = useState('West (Mumbai)');
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   if (!isOpen) return null;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setError(null);
+    if (password && password.trim().length > 0 && password.trim().length < 6) {
+      setError('Password must be at least 6 characters long.');
+      return;
+    }
     setLoading(true);
     try {
       await onSubmit({
@@ -39,14 +45,15 @@ export const CreateMasterModal: React.FC<CreateMasterModalProps> = ({
         code: code.trim(),
         email: email.trim().toLowerCase(),
         phone: phone.trim(),
-        password: password || 'Password@123',
+        password: password.trim() || 'Password@123',
         commissionShare: commissionShare || '20%',
         commission: commissionShare || '20%',
         region
       });
       onClose();
-    } catch (err) {
+    } catch (err: any) {
       console.error(err);
+      setError(err?.message || 'Failed to create Master. Please check input and permissions.');
     } finally {
       setLoading(false);
     }
@@ -75,6 +82,14 @@ export const CreateMasterModal: React.FC<CreateMasterModalProps> = ({
         </div>
 
         {/* Form */}
+        {error && (
+          <div className="mx-5 sm:mx-6 mt-4 p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs flex items-center justify-between">
+            <span>{error}</span>
+            <button type="button" onClick={() => setError(null)} className="text-red-400 hover:text-red-300">
+              <X size={14} />
+            </button>
+          </div>
+        )}
         <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-4 text-xs">
           <div>
             <label className="block font-medium text-slate-300 mb-1.5">Select Tenant</label>

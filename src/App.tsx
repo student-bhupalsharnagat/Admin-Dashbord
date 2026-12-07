@@ -830,70 +830,44 @@ export default function App() {
   };
 
   // Creation Handlers
-  const handleCreateMaster = async (data: any) => {
+  const submitHierarchyCreate = async (endpoint: string, data: any, successMsg: string, failureMsg: string) => {
     try {
-      const res = await fetch('/api/admin/masters', {
+      const token = localStorage.getItem('auth_token') || sessionStorage.getItem('auth_token');
+      const res = await fetch(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        },
+        credentials: 'include',
         body: JSON.stringify(data)
       });
       if (res.ok) {
-        showToast('Master created successfully', 'success');
-        await loadHierarchyData();
-        await loadDashboardData();
-      } else {
-        showToast('Failed to create Master', 'warning');
-      }
-    } catch {
-      showToast('Error creating Master', 'warning');
-    }
-  };
-
-  const handleCreateBroker = async (data: any) => {
-    try {
-      const res = await fetch('/api/admin/brokers', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-      });
-      if (res.ok) {
-        showToast('Broker registered successfully', 'success');
-        await loadHierarchyData();
-        await loadDashboardData();
-      } else {
-        showToast('Failed to create Broker', 'warning');
-      }
-    } catch {
-      showToast('Error creating Broker', 'warning');
-    }
-  };
-
-  const handleAddClient = async (data: any) => {
-    try {
-      const res = await fetch('/api/admin/clients', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data)
-      });
-      if (res.ok) {
-        showToast('Client onboarded successfully', 'success');
+        showToast(successMsg, 'success');
         await loadHierarchyData();
         await loadDashboardData();
       } else {
         const errData = await res.json().catch(() => ({}));
-        const errMsg = errData.message || errData.error || 'Failed to onboard Client';
+        const errMsg = errData.message || errData.error || failureMsg;
         showToast(errMsg, 'warning');
         throw new Error(errMsg);
       }
     } catch (err: any) {
-      if (err?.message && err.message !== 'Failed to onboard Client' && !err.message.includes('object Object')) {
-        // specific message already toasted
-      } else {
-        showToast('Error onboarding Client', 'warning');
+      if (!err?.message || err.message.includes('object Object')) {
+        showToast(failureMsg, 'warning');
       }
       throw err;
     }
   };
+
+  const handleCreateMaster = async (data: any) =>
+    submitHierarchyCreate('/api/admin/masters', data, 'Master created successfully', 'Failed to create Master');
+
+  const handleCreateBroker = async (data: any) =>
+    submitHierarchyCreate('/api/admin/brokers', data, 'Broker registered successfully', 'Failed to create Broker');
+
+  const handleAddClient = async (data: any) =>
+    submitHierarchyCreate('/api/admin/clients', data, 'Client onboarded successfully', 'Failed to onboard Client');
 
   const handleCreateTenant = async (data: any) => {
     try {

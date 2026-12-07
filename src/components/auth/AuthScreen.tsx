@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import React, { useState } from 'react';
 import {
   TrendingUp,
@@ -88,15 +89,18 @@ const DEMO_ACCOUNTS: Record<DemoRoleKey, DemoAccountConfig> = {
 };
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] }) => {
+  const showDemoLogin = !import.meta.env.PROD || import.meta.env.VITE_ENABLE_DEMO_LOGIN === 'true';
   const [authMode, setAuthMode] = useState<'signin' | 'signup'>('signin');
   const [selectedDemoRole, setSelectedDemoRole] = useState<DemoRoleKey>('Super Admin');
 
-  // Sign in form state (prefilled with exact email from screenshot)
-  const [email, setEmail] = useState('admin@platform.com');
-  const [password, setPassword] = useState('password123');
+  // Sign in form state
+  const [email, setEmail] = useState(showDemoLogin ? 'admin@platform.com' : '');
+  const [password, setPassword] = useState(showDemoLogin ? 'password123' : '');
   const [rememberMe, setRememberMe] = useState(true);
   const [showPassword, setShowPassword] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+  const [signUpSuccessMessage, setSignUpSuccessMessage] = useState('');
+  const [signUpRedirectUrl, setSignUpRedirectUrl] = useState('');
 
   const safeTenants = Array.isArray(tenants) && tenants.length > 0
     ? tenants
@@ -112,7 +116,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
   const [signUpEmail, setSignUpEmail] = useState('');
   const [signUpPassword, setSignUpPassword] = useState('');
   const [signUpConfirmPassword, setSignUpConfirmPassword] = useState('');
-  const [signUpRole, setSignUpRole] = useState<UserRole>('CLIENT');
+  const [signUpRole, setSignUpRole] = useState<UserRole>('BROKER');
   const [signUpTenantId, setSignUpTenantId] = useState(safeTenants[0]?.id || 'TNT-001');
   const [agreeTerms, setAgreeTerms] = useState(true);
 
@@ -186,10 +190,12 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
         setErrorMessage(err.message);
         return;
       }
-      // If server returned invalid credentials or offline, fallback smoothly via real demo session
-      const matchingDemo = Object.values(DEMO_ACCOUNTS).find(
-        d => d.email.toLowerCase() === email.trim().toLowerCase()
-      );
+      // In non-production / explicit demo mode only, allow matching demo account fallback
+      const matchingDemo = showDemoLogin
+        ? Object.values(DEMO_ACCOUNTS).find(
+            d => d.email.toLowerCase() === email.trim().toLowerCase()
+          )
+        : undefined;
       if (matchingDemo && matchingDemo.role !== 'CLIENT') {
         try {
           const demoRes = await fetch('/api/auth/demo', {
@@ -228,6 +234,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
   const handleSignUp = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMessage('');
+    setSignUpSuccessMessage('');
+    setSignUpRedirectUrl('');
 
     if (!signUpName.trim() || !signUpEmail.trim() || !signUpPassword) {
       setErrorMessage('Please fill out all required fields.');
@@ -250,7 +258,6 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
     }
 
     setIsSubmitting(true);
-    const selectedTenant = safeTenants.find(t => t.id === signUpTenantId) || safeTenants[0];
 
     try {
       const res = await fetch('/api/auth/register', {
@@ -258,7 +265,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           name: signUpName.trim(),
-          email: signUpEmail.trim(),
+          email: signUpEmail.trim().toLowerCase(),
           password: signUpPassword,
           role: signUpRole,
           tenantId: signUpTenantId
@@ -266,38 +273,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
         credentials: 'include'
       });
 
-      const data = await res.json();
-      if (res.ok && data.user) {
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMessage(data.message || data.error || 'Failed to create account. Please try again.');
+        return;
+      }
+
+      if (data.redirectToTradingPlatform || data.user?.role === 'CLIENT') {
+        setSignUpSuccessMessage(
+          data.message || 'Trader Client account created successfully! Please login via the Trading Platform.'
+        );
+        setSignUpRedirectUrl(data.tradingPlatformUrl || 'https://trading-platform-2t6r.onrender.com');
+        return;
+      }
+
+      if (data.token) {
+        localStorage.setItem('auth_token', data.token);
+        sessionStorage.setItem('auth_token', data.token);
+      }
+
+      if (data.user) {
         onLogin(data.user);
       } else {
-        // If account already exists or specific message, fallback to registered user state
-        const generatedUser: AuthUser = {
-          id: `usr_${Date.now()}`,
-          name: signUpName.trim(),
-          email: signUpEmail.trim().toLowerCase(),
-          role: signUpRole,
-          roleName: signUpRole.replace(/_/g, ' '),
-          tenant_id: signUpRole === 'SUPER_ADMIN' ? null : signUpTenantId,
-          tenant_name: selectedTenant?.name || 'Alpha Prime Capital',
-          permissions: ['dashboard.view', 'orders.view', 'trades.view', 'positions.view', 'funds.view', 'kyc.view', 'support.view', 'users.view', 'brokers.view', 'masters.view', 'clients.view']
-        };
-        (generatedUser as any).client_code = `VTX-${Math.floor(10000 + Math.random() * 90000)}`;
-        onLogin(generatedUser);
+        setErrorMessage('Account created, but no session user was returned. Please Sign In.');
       }
     } catch (err: any) {
-      // Seamless resilient fallback
-      const generatedUser: AuthUser = {
-        id: `usr_${Date.now()}`,
-        name: signUpName.trim(),
-        email: signUpEmail.trim().toLowerCase(),
-        role: signUpRole,
-        roleName: signUpRole.replace(/_/g, ' '),
-        tenant_id: signUpRole === 'SUPER_ADMIN' ? null : signUpTenantId,
-        tenant_name: selectedTenant?.name || 'Alpha Prime Capital',
-        permissions: ['dashboard.view', 'orders.view', 'trades.view', 'positions.view', 'funds.view', 'kyc.view', 'support.view', 'users.view', 'brokers.view', 'masters.view', 'clients.view']
-      };
-      (generatedUser as any).client_code = `VTX-${Math.floor(10000 + Math.random() * 90000)}`;
-      onLogin(generatedUser);
+      setErrorMessage(err?.message || 'Unable to connect to authentication server. Please try again.');
     } finally {
       setIsSubmitting(false);
     }
@@ -393,6 +394,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
               onClick={() => {
                 setAuthMode('signin');
                 setErrorMessage('');
+                setSignUpSuccessMessage('');
               }}
               className={`flex-1 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
                 authMode === 'signin'
@@ -407,6 +409,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
               onClick={() => {
                 setAuthMode('signup');
                 setErrorMessage('');
+                setSignUpSuccessMessage('');
               }}
               className={`flex-1 py-2 text-xs font-semibold rounded-lg transition-all cursor-pointer ${
                 authMode === 'signup'
@@ -430,8 +433,8 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
             </p>
           </div>
 
-          {/* Quick Login Demo Accounts Box (Shown in Sign-In mode) */}
-          {authMode === 'signin' && (
+          {/* Quick Login Demo Accounts Box (Non-production or explicitly enabled only) */}
+          {authMode === 'signin' && showDemoLogin && (
             <div className="bg-[#0b1325]/50 border border-[#172544] rounded-xl p-3.5 sm:p-4 mb-6">
               <span className="text-[11px] text-slate-400 font-medium block mb-2.5">
                 Quick login (demo accounts):
@@ -458,11 +461,43 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
             </div>
           )}
 
+          {/* Sign Up Success Banner (Trader Client Redirect) */}
+          {signUpSuccessMessage && (
+            <div className="mb-4 p-3.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs space-y-2.5">
+              <div className="flex items-start gap-2">
+                <CheckCircle size={15} className="text-emerald-400 shrink-0 mt-0.5" />
+                <span>{signUpSuccessMessage}</span>
+              </div>
+              <a
+                href={signUpRedirectUrl || 'https://trading-platform-2t6r.onrender.com'}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-semibold transition-colors"
+              >
+                Login on Trading Platform →
+              </a>
+            </div>
+          )}
+
           {/* Error Message */}
           {errorMessage && (
-            <div className="mb-4 p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2">
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0" />
-              {errorMessage}
+            <div className="mb-4 p-3 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-start gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-400 shrink-0 mt-1.5" />
+              <div className="space-y-1">
+                <span>{errorMessage}</span>
+                {(errorMessage.includes('Trading Platform') || errorMessage.includes('Trader Clients cannot access')) && (
+                  <div>
+                    <a
+                      href="https://trading-platform-2t6r.onrender.com"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1 text-blue-300 hover:text-blue-200 underline font-semibold"
+                    >
+                      Login on Trading Platform →
+                    </a>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -623,10 +658,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
                     onChange={e => setSignUpRole(e.target.value as UserRole)}
                     className="w-full px-3 py-2 bg-[#091021] border border-[#1a2849] rounded-lg text-xs text-slate-100 focus:outline-none focus:border-blue-500"
                   >
-                    <option value="CLIENT">Client (Trader)</option>
-                    <option value="SUB_BROKER">Sub-Broker</option>
                     <option value="BROKER">Broker</option>
+                    <option value="SUB_BROKER">Sub-Broker</option>
                     <option value="MASTER">Master Franchise</option>
+                    <option value="CLIENT">Client (Trader)</option>
                   </select>
                 </div>
 
@@ -663,7 +698,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
                     required
                     value={signUpPassword}
                     onChange={e => setSignUpPassword(e.target.value)}
-                    placeholder="At least 8 characters"
+                    placeholder="At least 6 characters"
                     className="w-full pl-10 pr-4 py-2 bg-[#091021] border border-[#1a2849] rounded-lg text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-blue-500 transition-colors"
                   />
                 </div>
@@ -710,9 +745,10 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
               {/* Submit Sign Up */}
               <button
                 type="submit"
-                className="w-full mt-2 py-2.5 px-4 bg-[#2563eb] hover:bg-blue-600 active:bg-blue-700 text-white font-semibold text-sm rounded-lg shadow-lg shadow-blue-600/30 transition-all"
+                disabled={isSubmitting}
+                className="w-full mt-2 py-2.5 px-4 bg-[#2563eb] hover:bg-blue-600 active:bg-blue-700 disabled:opacity-60 text-white font-semibold text-sm rounded-lg shadow-lg shadow-blue-600/30 transition-all"
               >
-                Create Account
+                {isSubmitting ? 'Creating Account...' : 'Create Account'}
               </button>
 
               {/* Toggle to Sign In */}
@@ -734,18 +770,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({ onLogin, tenants = [] })
         </div>
       </div>
 
-      {/* FLOATING HELP BUTTON: Bottom-Right (as in screenshot) */}
-      <button
-        onClick={() => setShowHelpModal(true)}
-        className="fixed bottom-6 right-6 w-9 h-9 rounded-full bg-white text-slate-900 font-bold text-sm flex items-center justify-center shadow-xl hover:bg-slate-100 hover:scale-105 active:scale-95 transition-all z-30"
-        title="Platform Help & Demo Credentials"
-        aria-label="Platform Help"
-      >
-        ?
-      </button>
+      {/* FLOATING HELP BUTTON: Non-production / demo mode only */}
+      {showDemoLogin && (
+        <button
+          onClick={() => setShowHelpModal(true)}
+          className="fixed bottom-6 right-6 w-9 h-9 rounded-full bg-white text-slate-900 font-bold text-sm flex items-center justify-center shadow-xl hover:bg-slate-100 hover:scale-105 active:scale-95 transition-all z-30"
+          title="Platform Help & Demo Credentials"
+          aria-label="Platform Help"
+        >
+          ?
+        </button>
+      )}
 
       {/* HELP & DEMO ACCOUNTS MODAL */}
-      {showHelpModal && (
+      {showDemoLogin && showHelpModal && (
         <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-[#0b1325] border border-[#172544] rounded-2xl max-w-lg w-full p-6 shadow-2xl animate-in zoom-in-95">
             <div className="flex items-center justify-between pb-4 border-b border-[#172544]">
